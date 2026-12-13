@@ -15,6 +15,7 @@ import {
   FilePlus,
   Folder,
   FolderPlus,
+  Globe,
   Grid2X2,
   Home,
   Info,
@@ -31,9 +32,12 @@ import {
 } from 'lucide-react'
 import type { ServerSession } from '../../../../domain/connection/types'
 import type { RemoteFile } from '../../../../domain/filesystem/types'
+import type { DeploymentProgress } from '../../../../domain/websites/types'
 import { rpc, errorText } from '../../app/api'
 import { useAction } from '../../hooks/use-action'
 import { useApp } from '../../app/store'
+import { PublishWizard } from '../websites/PublishWizard'
+import { DeploymentProgressView, readinessLabel } from '../websites/DeploymentProgressView'
 import {
   bytes,
   Empty,
@@ -62,12 +66,14 @@ export function Explorer({
   active,
   openTerminal,
   openEditor,
+  openWebsite,
   request,
 }: {
   session: ServerSession
   active: boolean
   openTerminal: (cwd: string) => void
   openEditor: (path: string) => void
+  openWebsite?: (websiteId: string, sourcePath?: string, openUpdate?: boolean) => void
   request?: { id: string; cwd: string }
 }) {
   const sessionId = session.id
@@ -90,6 +96,9 @@ export function Explorer({
   const [context, setContext] = useState<{ x: number; y: number }>()
   const [dragging, setDragging] = useState(false)
   const [cancellable, setCancellable] = useState(false)
+  const [deployingHere, setDeployingHere] = useState(false)
+  const [deployOps, setDeployOps] = useState<Record<string, DeploymentProgress>>({})
+  const [progressModalId, setProgressModalId] = useState<string>()
   const hidden = useApp((s) => s.preferences.hiddenFiles)
   const { busy, run } = useAction()
   const scroll = useRef<HTMLDivElement>(null)
@@ -146,6 +155,19 @@ export function Explorer({
     overscan: 12,
   })
   useEffect(() => {
+    if (!active || session.state !== 'CONNECTED' || !session.sftp) return
+    let cancelled = false
+    void rpc('websites.operations', { sessionId })
+      .then((items) => {
+        if (!cancelled)
+          setDeployOps((old) => ({ ...old, ...Object.fromEntries(items.map((i) => [i.id, i])) }))
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [active, session.state, session.sftp, sessionId])
+  useEffect(() => {
     const stop = window.vps.onEvent((event) => {
       if (
         event.type === 'transfer' &&
@@ -153,9 +175,27 @@ export function Explorer({
         event.job.status === 'COMPLETED'
       )
         void client.invalidateQueries({ queryKey: ['directory', sessionId] })
+      if (event.type === 'website-deployment' && event.operation.sessionId === sessionId)
+        setDeployOps((old) => ({ ...old, [event.operation.id]: event.operation }))
     })
     return stop
   }, [client, sessionId])
+  const latestDeployOp = useMemo(
+    () =>
+      Object.values(deployOps)
+        .filter(
+          (o) =>
+            o.state === 'running' ||
+            o.state === 'interrupted' ||
+            (o.readiness &&
+              ['waiting_for_dns', 'https_needs_attention', 'ready_on_vps'].includes(
+                o.readiness.state,
+              )),
+        )
+        .at(-1),
+    [deployOps],
+  )
+  const modalDeployOp = progressModalId ? deployOps[progressModalId] : undefined
   const navigate = (next: string) => {
     if (next === path) return
     setHistory((h) => [...h.slice(0, index + 1), next])
@@ -449,6 +489,10 @@ export function Explorer({
               <FilePlus size={16} />
               New file
             </button>
+            <button disabled={busy || !session.sftp} onClick={() => setDeployingHere(true)}>
+              <Globe size={15} />
+              Deploy here
+            </button>
             <span className="separator" />
             <IconButton
               title="Download selected"
@@ -532,6 +576,25 @@ export function Explorer({
               </Menu.Portal>
             </Menu.Root>
           </div>
+          {latestDeployOp && (
+            <div className="explorer-deploy-banner" role="status">
+              <span>
+                <strong>{latestDeployOp.stage}</strong>
+                {latestDeployOp.readiness
+                  ? ` · ${readinessLabel(latestDeployOp.readiness.state)}`
+                  : ` · ${latestDeployOp.state}`}
+                {latestDeployOp.lastVerifiedState ? ` — ${latestDeployOp.lastVerifiedState}` : ''}
+              </span>
+              <span className="website-inline-actions">
+                <button onClick={() => setProgressModalId(latestDeployOp.id)}>View progress</button>
+                {openWebsite && (
+                  <button onClick={() => openWebsite(latestDeployOp.websiteId)}>
+                    Open in Websites
+                  </button>
+                )}
+              </span>
+            </div>
+          )}
           <div className="directory-filter">
             {cancellable && busy && (
               <button
@@ -896,6 +959,62 @@ export function Explorer({
               </div>
             </form>
           )}
+        </Modal>
+      )}
+      {deployingHere && (
+        <PublishWizard
+          session={session}
+          initialPath={path}
+          onClose={() => setDeployingHere(false)}
+          onOpenExistingUpdate={(websiteId, sourceFolder) => {
+            setDeployingHere(false)
+            openWebsite?.(websiteId, sourceFolder, true)
+          }}
+          onPublished={() => {
+            void client.invalidateQueries({ queryKey: ['websites', sessionId] })
+          }}
+        />
+      )}
+      {modalDeployOp && (
+        <Modal
+          title="Website deployment progress"
+          description={`${session.profile.displayName || session.profile.host} · ${path}`}
+          onClose={() => setProgressModalId(undefined)}
+          wide
+        >
+          <DeploymentProgressView
+            operation={modalDeployOp}
+            onCancel={() =>
+              void run(() => rpc('websites.cancel', { sessionId, operationId: modalDeployOp.id }))
+            }
+            onCheckAgain={() =>
+              void run(async () => {
+                const readiness = await rpc('websites.checkReadiness', {
+                  sessionId,
+                  websiteId: modalDeployOp.websiteId,
+                  elevation: 'sudo',
+                  attemptAcme: false,
+                })
+                setDeployOps((old) => ({
+                  ...old,
+                  [modalDeployOp.id]: {
+                    ...modalDeployOp,
+                    readiness,
+                    lastVerifiedState: readiness.summary,
+                  },
+                }))
+              })
+            }
+            onOpenWebsite={(url) => void run(() => rpc('shell.openExternal', { url }))}
+            onReviewRecovery={
+              openWebsite
+                ? () => {
+                    setProgressModalId(undefined)
+                    openWebsite(modalDeployOp.websiteId)
+                  }
+                : undefined
+            }
+          />
         </Modal>
       )}
     </div>

@@ -66,6 +66,46 @@ test('website IPC validates input, requires an authenticated session and preserv
         } as never),
       ),
     ).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
+    expect(
+      await page.evaluate(() =>
+        window.vps.invoke('websites.inspectFolder', {
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          path: '/home/demo/site',
+          elevation: 'none',
+        }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+    expect(
+      await page.evaluate(() =>
+        window.vps.invoke('websites.preparePublish', {
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          request: {
+            sourcePath: '/home/demo/site',
+            name: 'Bad',
+            domain: 'bad domain; rm -rf /',
+            strategy: 'static',
+          },
+        } as never),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
+    expect(
+      await page.evaluate(() =>
+        window.vps.invoke('websites.checkReadiness', {
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          websiteId: '00000000-0000-4000-8000-000000000002',
+          elevation: 'none',
+        }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+    expect(
+      await page.evaluate(() =>
+        window.vps.invoke('websites.reconcile', {
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          websiteId: '00000000-0000-4000-8000-000000000002',
+          elevation: 'none',
+        }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
     expect(await readFile(join(directory, 'websites.json'), 'utf8')).toBe(
       'CORRUPT WEBSITE METADATA',
     )

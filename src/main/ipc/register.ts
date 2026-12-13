@@ -111,7 +111,9 @@ export async function registerApi(
   const websiteRepository = new WebsiteRepository(app.getPath('userData'))
   // Corrupt feature metadata disables Websites; other desktop apps remain available.
   await websiteRepository.load().catch(() => {})
-  const websites = new WebsiteManager(sessions, websiteRepository, confirm, emit)
+  const websites = new WebsiteManager(sessions, websiteRepository, confirm, emit, {
+    getTransfers: () => transfers.list(),
+  })
   const websiteSources = new Map<
     string,
     { sessionId: string; path: string; zip: boolean; expires: number }
@@ -134,6 +136,11 @@ export async function registerApi(
   }
   const handlers: Handlers = {
     'websites.discover': (p) => websites.discover(p.sessionId, p.elevation),
+    'websites.inspectFolder': (p) => websites.inspectFolder(p.sessionId, p.path, p.elevation),
+    'websites.preparePublish': (p) => websites.preparePublish(p.sessionId, p.request),
+    'websites.checkReadiness': (p) =>
+      websites.checkReadiness(p.sessionId, p.websiteId, p.elevation, p.attemptAcme),
+    'websites.reconcile': (p) => websites.reconcile(p.sessionId, p.websiteId, p.elevation),
     'websites.save': (p) => websites.register(p.sessionId, p.config, p.websiteId),
     'websites.pickSource': async (p) => {
       sessions.get(p.sessionId)
@@ -180,6 +187,7 @@ export async function registerApi(
         p.elevation,
         p.paths,
         local,
+        p.selectedServices,
       )
     },
     'websites.discard': (p) => websites.discard(p.sessionId, p.token),

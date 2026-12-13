@@ -22,12 +22,15 @@ import {
   type DeploymentProgress,
   type DeploymentHistory,
   type HealthResult,
+  type ReadinessReport,
+  type ReconciliationResult,
   type Elevation,
   type UpdateSource,
   type UpdateMethod,
 } from '../../../../domain/websites/types'
 import { rpc, errorText } from '../../app/api'
 import { bytes, Empty, ErrorMessage, Loading, Modal, PageHeading } from '../../components/ui'
+import { DeploymentProgressView, readinessLabel } from './DeploymentProgressView'
 import './websites.css'
 
 const split = (text: string) =>
@@ -274,22 +277,29 @@ function UpdateWizard({
   site,
   sessionId,
   elevation,
+  initialRemotePath,
   onClose,
   onStarted,
 }: {
   site: WebsiteView
   sessionId: string
   elevation: Elevation
+  initialRemotePath?: string
   onClose: () => void
   onStarted: () => void
 }) {
   const [method, setMethod] = useState<UpdateMethod>('full')
-  const [kind, setKind] = useState<'folder' | 'zip' | 'remote' | 'git'>('folder')
+  const [kind, setKind] = useState<'folder' | 'zip' | 'remote' | 'git'>(
+    initialRemotePath ? 'remote' : 'folder',
+  )
   const [local, setLocal] = useState<{ token: string; name: string }>()
-  const [remote, setRemote] = useState(''),
+  const [remote, setRemote] = useState(initialRemotePath ?? site.sourcePath ?? ''),
     [url, setUrl] = useState(''),
     [revision, setRevision] = useState(''),
     [paths, setPaths] = useState('')
+  const [diffCandidates, setDiffCandidates] = useState<string[]>([])
+  const [pickedPaths, setPickedPaths] = useState<string[]>([])
+  const [selectedServices, setSelectedServices] = useState<string[]>()
   const [preview, setPreview] = useState<DeploymentPreview>(),
     [ack, setAck] = useState(false),
     [busy, setBusy] = useState(false),
@@ -299,28 +309,63 @@ function UpdateWizard({
     if (preview) void rpc('websites.discard', { sessionId, token: preview.token }).catch(() => {})
     onClose()
   }
-  const inspect = async () => {
+  const buildSource = (): UpdateSource => {
+    if (method === 'rebuild') return { kind: 'current' }
+    if (kind === 'remote') return { kind: 'remote', path: remote }
+    if (kind === 'git') return { kind: 'git', url, revision }
+    if (!local) throw new Error('Select a project source first.')
+    return { kind: 'local', token: local.token }
+  }
+  const scanDiffForPatch = async () => {
     setBusy(true)
     setError('')
     try {
-      let source: UpdateSource
-      if (method === 'rebuild') source = { kind: 'current' }
-      else if (kind === 'remote') source = { kind: 'remote', path: remote }
-      else if (kind === 'git') source = { kind: 'git', url, revision }
-      else {
-        if (!local) throw new Error('Select a project source first.')
-        source = { kind: 'local', token: local.token }
+      const source = buildSource()
+      const scanPreview = await rpc('websites.prepare', {
+        sessionId,
+        websiteId: site.id,
+        method: 'full',
+        source,
+        elevation,
+        paths: [],
+      })
+      await rpc('websites.discard', { sessionId, token: scanPreview.token }).catch(() => {})
+      const candidates = [
+        ...scanPreview.changes.added,
+        ...scanPreview.changes.changed,
+        ...(scanPreview.changes.permissionChanged ?? []),
+      ]
+      setDiffCandidates(candidates)
+      setPickedPaths(candidates)
+      setPaths(candidates.join('\n'))
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const inspect = async (overrideMethod?: UpdateMethod, overrideServices?: string[]) => {
+    setBusy(true)
+    setError('')
+    try {
+      const activeMethod = overrideMethod ?? method
+      const source = activeMethod === 'rebuild' ? ({ kind: 'current' } as const) : buildSource()
+      if (preview)
+        await rpc('websites.discard', { sessionId, token: preview.token }).catch(() => {})
+      const chosenServices = overrideServices ?? selectedServices
+      const result = await rpc('websites.prepare', {
+        sessionId,
+        websiteId: site.id,
+        method: activeMethod,
+        source,
+        elevation,
+        paths: activeMethod === 'partial' ? split(paths) : [],
+        ...(chosenServices?.length ? { selectedServices: chosenServices } : {}),
+      })
+      setPreview(result)
+      if (result.composeScope && !overrideServices) {
+        setSelectedServices(result.composeScope.selectedServices)
       }
-      setPreview(
-        await rpc('websites.prepare', {
-          sessionId,
-          websiteId: site.id,
-          method,
-          source,
-          elevation,
-          paths: split(paths),
-        }),
-      )
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -349,8 +394,8 @@ function UpdateWizard({
               disabled={busy}
               onChange={(e) => setMethod(e.target.value as UpdateMethod)}
             >
-              <option value="full">Full project update</option>
-              <option value="partial">Partial update · selected files/directories</option>
+              <option value="full">Complete build (Full project update)</option>
+              <option value="partial">Patch · selected files/directories</option>
               <option value="rebuild">Rebuild current deployed source</option>
             </select>
           </label>
@@ -365,6 +410,7 @@ function UpdateWizard({
                   onChange={(e) => {
                     setKind(e.target.value as typeof kind)
                     setLocal(undefined)
+                    setDiffCandidates([])
                   }}
                 >
                   <option value="folder">Local Windows project folder</option>
@@ -433,16 +479,48 @@ function UpdateWizard({
                 </>
               )}
               {method === 'partial' && (
-                <label>
-                  Relative files/directories to include
-                  <textarea
-                    disabled={busy}
-                    rows={3}
-                    placeholder={'src/frontend\npublic/assets'}
-                    value={paths}
-                    onChange={(e) => setPaths(e.target.value)}
-                  />
-                </label>
+                <>
+                  <div className="website-inline-actions">
+                    <button type="button" disabled={busy} onClick={() => void scanDiffForPatch()}>
+                      Scan diff to pick files
+                    </button>
+                    {diffCandidates.length > 0 && (
+                      <small>
+                        {pickedPaths.length} of {diffCandidates.length} changed files selected
+                      </small>
+                    )}
+                  </div>
+                  {diffCandidates.length > 0 && (
+                    <div className="website-service-picker">
+                      {diffCandidates.slice(0, 100).map((file) => (
+                        <label className="website-checkbox" key={file}>
+                          <input
+                            type="checkbox"
+                            checked={pickedPaths.includes(file)}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? [...pickedPaths, file]
+                                : pickedPaths.filter((p) => p !== file)
+                              setPickedPaths(next)
+                              setPaths(next.join('\n'))
+                            }}
+                          />
+                          <code>{file}</code>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  <label>
+                    Relative files/directories to include
+                    <textarea
+                      disabled={busy}
+                      rows={3}
+                      placeholder={'src/frontend\npublic/assets'}
+                      value={paths}
+                      onChange={(e) => setPaths(e.target.value)}
+                    />
+                  </label>
+                </>
               )}
             </>
           )}
@@ -465,14 +543,82 @@ function UpdateWizard({
           <div className="website-preview-summary">
             <strong>
               {preview.fileCount.toLocaleString()} files · {bytes(preview.bytes)}
+              {preview.noChanges ? ' · No changes' : ''}
             </strong>
             <span>
               {preview.services.length
                 ? `Rebuild/recreate: ${preview.services.join(', ')}`
                 : 'Publish static assets'}{' '}
               · {bytes(preview.freeBytes)} free
+              {preview.capacity?.freeInodes !== undefined
+                ? ` · ${preview.capacity.freeInodes.toLocaleString()} free inodes`
+                : ''}
             </span>
           </div>
+
+          {preview.noChanges && (
+            <div className="website-inline-actions">
+              <p className="website-note">
+                <strong>No changes:</strong> The source manifest matches the active release.
+              </p>
+              <button
+                disabled={busy}
+                onClick={() => {
+                  setMethod('rebuild')
+                  void inspect('rebuild')
+                }}
+              >
+                Switch to Rebuild
+              </button>
+            </div>
+          )}
+
+          {preview.composeScope && preview.composeScope.availableServices.length > 0 && (
+            <div className="website-service-picker">
+              <strong>Compose services for this deployment</strong>
+              {preview.composeScope.uncertain && (
+                <p className="website-note">
+                  <strong>Decision required:</strong> {preview.composeScope.uncertainReason}
+                </p>
+              )}
+              {preview.composeScope.databaseReadiness && (
+                <p className="website-note">{preview.composeScope.databaseReadiness.detail}</p>
+              )}
+              <div className="website-inline-actions">
+                {preview.composeScope.availableServices.map((svc) => {
+                  const checked = (
+                    selectedServices ?? preview.composeScope!.selectedServices
+                  ).includes(svc)
+                  return (
+                    <label className="website-checkbox" key={svc}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busy}
+                        onChange={(e) => {
+                          const current = selectedServices ?? preview.composeScope!.selectedServices
+                          const next = e.target.checked
+                            ? [...new Set([...current, svc])]
+                            : current.filter((s) => s !== svc)
+                          setSelectedServices(next)
+                        }}
+                      />
+                      {svc}
+                      {preview.composeScope!.suggestedServices.includes(svc) ? ' (suggested)' : ''}
+                    </label>
+                  )
+                })}
+                <button
+                  type="button"
+                  disabled={busy || !selectedServices?.length}
+                  onClick={() => void inspect(method, selectedServices)}
+                >
+                  Confirm service selection
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="website-diff-grid">
             {(['added', 'changed', 'removed'] as const).map((key) => (
               <details key={key}>
@@ -488,6 +634,34 @@ function UpdateWizard({
               </details>
             ))}
           </div>
+
+          {!!preview.changes.permissionChanged?.length && (
+            <details>
+              <summary>
+                Permission-only changes · {preview.changes.permissionChanged.length}
+              </summary>
+              <ul>
+                {preview.changes.permissionChanged.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+
+          {!!preview.changes.retainedAssets?.length && (
+            <details>
+              <summary>
+                Retained hashed previous assets (compatibility window) ·{' '}
+                {preview.changes.retainedAssets.length}
+              </summary>
+              <ul>
+                {preview.changes.retainedAssets.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+
           <details>
             <summary>Protected resources · {preview.protected.length}</summary>
             <ul>
@@ -496,6 +670,13 @@ function UpdateWizard({
               ))}
             </ul>
           </details>
+
+          {preview.recoveryPlan && (
+            <p className="website-note">
+              <strong>Recovery:</strong> {preview.recoveryPlan}
+            </p>
+          )}
+
           {preview.warnings.map((w) => (
             <p className="website-note" key={w}>
               {w}
@@ -567,12 +748,14 @@ export function Websites({
   openFolder,
   openTerminal,
   openEditor,
+  request,
 }: {
   session: ServerSession
   active: boolean
   openFolder: (path: string) => void
   openTerminal: (path: string) => void
   openEditor: (path: string) => void
+  request?: { id: string; websiteId?: string; sourcePath?: string; openUpdate?: boolean }
 }) {
   const sessionId = session.id,
     client = useQueryClient()
@@ -585,24 +768,34 @@ export function Websites({
   const [selected, setSelected] = useState<string>(),
     [tab, setTab] = useState<'overview' | 'logs' | 'history' | 'configuration'>('overview')
   const [form, setForm] = useState<{ site?: WebsiteView }>(),
-    [update, setUpdate] = useState<WebsiteView>(),
+    [update, setUpdate] = useState<{ site: WebsiteView; sourcePath?: string }>(),
     [restore, setRestore] = useState<DeploymentHistory>(),
     [restoreAck, setRestoreAck] = useState(false)
   const [operations, setOperations] = useState<Record<string, DeploymentProgress>>({}),
-    [manualHealth, setHealth] = useState<Record<string, HealthResult>>({})
+    [manualHealth, setHealth] = useState<Record<string, HealthResult>>({}),
+    [manualReadiness, setReadiness] = useState<Record<string, ReadinessReport>>({}),
+    [reconciled, setReconciled] = useState<ReconciliationResult>()
   const [error, setError] = useState(''),
     [notice, setNotice] = useState(''),
     [busy, setBusy] = useState(false),
     [liveLogs, setLiveLogs] = useState(false)
   const [historyLog, setHistoryLog] = useState<DeploymentHistory>()
-  const [clock, setClock] = useState(() => Date.now())
   const query = useQuery({
     queryKey: ['websites', sessionId, elevation],
     queryFn: () => rpc('websites.discover', { sessionId, elevation }),
     enabled: active,
   })
-  const allSites = query.data?.websites ?? [],
-    site = allSites.find((s) => s.id === selected) ?? allSites[0]
+  const [handledRequest, setHandledRequest] = useState<string>()
+  const allSites = query.data?.websites ?? []
+  if (request && request.id !== handledRequest && (!request.openUpdate || allSites.length > 0)) {
+    setHandledRequest(request.id)
+    if (request.websiteId) setSelected(request.websiteId)
+    if (request.openUpdate && request.websiteId) {
+      const target = allSites.find((s) => s.id === request.websiteId)
+      if (target) setUpdate({ site: target, sourcePath: request.sourcePath })
+    }
+  }
+  const site = allSites.find((s) => s.id === selected) ?? allSites[0]
   const registered = !!site?.record
   const healthQuery = useQuery({
     queryKey: ['website-health', sessionId, site?.id],
@@ -612,25 +805,11 @@ export function Websites({
   })
   const health =
     site && healthQuery.data ? { [site.id]: healthQuery.data, ...manualHealth } : manualHealth
+  const readiness = site ? (manualReadiness[site.id] ?? site.readiness) : undefined
   const operation = Object.values(operations)
     .filter((o) => o.websiteId === site?.id)
     .at(-1)
   const running = operation?.state === 'running'
-  useEffect(() => {
-    if (!active || !running) return
-    const timer = setInterval(() => setClock(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [active, running])
-  const elapsed = operation
-    ? Math.max(
-        1,
-        Math.round(
-          ((operation.finishedAt ? Date.parse(operation.finishedAt) : clock) -
-            Date.parse(operation.startedAt)) /
-            1000,
-        ),
-      )
-    : 0
   const history = useQuery({
     queryKey: ['website-history', sessionId, site?.id],
     queryFn: () => rpc('websites.history', { sessionId, websiteId: site!.id }),
@@ -863,7 +1042,7 @@ export function Websites({
                   disabled={
                     !registered || site.record?.config.strategy === 'manual' || running || busy
                   }
-                  onClick={() => setUpdate(site)}
+                  onClick={() => setUpdate({ site })}
                 >
                   <Upload size={14} />
                   Update website
@@ -932,6 +1111,16 @@ export function Websites({
                         {health[site.id]?.code ? ` · HTTP ${health[site.id].code}` : ''}
                       </dd>
                     </div>
+                    {readiness && (
+                      <div>
+                        <dt>Public readiness</dt>
+                        <dd>
+                          <span className={`readiness-badge ${readiness.state}`}>
+                            {readinessLabel(readiness.state)}
+                          </span>
+                        </dd>
+                      </div>
+                    )}
                     <div>
                       <dt>HTTPS configuration</dt>
                       <dd>
@@ -977,8 +1166,38 @@ export function Websites({
                       <Activity size={14} />
                       Check application health
                     </button>
+                    {registered && (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void act(async () => {
+                            const report = await rpc('websites.checkReadiness', {
+                              sessionId,
+                              websiteId: site.id,
+                              elevation,
+                              attemptAcme: false,
+                            })
+                            setReadiness((old) => ({ ...old, [site.id]: report }))
+                            setNotice(report.summary)
+                          })
+                        }
+                      >
+                        <RefreshCw size={14} />
+                        Check again
+                      </button>
+                    )}
                     {health[site.id] && <small>{health[site.id].detail}</small>}
                   </div>
+                  {reconciled && reconciled.websiteId === site.id && (
+                    <div className="website-progress-summary" role="status">
+                      <p>
+                        <strong>Reconciliation:</strong> {reconciled.summary}
+                      </p>
+                      <p>
+                        <strong>Next action:</strong> {reconciled.nextAction}
+                      </p>
+                    </div>
+                  )}
                   <p className="website-note">
                     A running container is a process state. Application health and HTTPS routing are
                     separate checks; server-side results do not prove public reachability from other
@@ -1152,46 +1371,53 @@ export function Websites({
                 </>
               )}
               {operation && (
-                <section className="website-progress" aria-live="polite">
-                  <div>
-                    <strong>{operation.stage}</strong>
-                    <span>
-                      {operation.state} · {elapsed}s elapsed
-                    </span>
-                  </div>
-                  {operation.total > 0 && (
-                    <>
-                      <progress
-                        value={operation.transferred}
-                        max={Math.max(operation.total, operation.transferred)}
-                      />
-                      <small>
-                        {bytes(operation.transferred)} / {bytes(operation.total)} source transfer ·{' '}
-                        {bytes(operation.transferred / Math.max(1, elapsed))}/s average
-                      </small>
-                    </>
-                  )}
-                  {running && (
-                    <button
-                      disabled={!operation.cancellable}
-                      onClick={() =>
-                        void act(() =>
-                          rpc('websites.cancel', { sessionId, operationId: operation.id }),
-                        )
-                      }
-                    >
-                      {operation.cancellable
-                        ? 'Cancel before activation'
-                        : 'Activation / verification in progress'}
-                    </button>
-                  )}
-                  <pre className="website-log" aria-label="Live deployment logs">
-                    {operation.log.join('\n')}
-                  </pre>
-                  {operation.state === 'failed' || operation.state === 'interrupted' ? (
-                    <button onClick={() => setTab('history')}>Review backups and recovery</button>
-                  ) : null}
-                </section>
+                <DeploymentProgressView
+                  operation={operation}
+                  busy={busy}
+                  onCancel={() =>
+                    void act(() => rpc('websites.cancel', { sessionId, operationId: operation.id }))
+                  }
+                  onRetry={() => setUpdate({ site })}
+                  onCheckAgain={() =>
+                    void act(async () => {
+                      const report = await rpc('websites.checkReadiness', {
+                        sessionId,
+                        websiteId: site.id,
+                        elevation,
+                        attemptAcme: false,
+                      })
+                      setReadiness((old) => ({ ...old, [site.id]: report }))
+                      setNotice(report.summary)
+                    })
+                  }
+                  onIssueAcme={() =>
+                    void act(async () => {
+                      const report = await rpc('websites.checkReadiness', {
+                        sessionId,
+                        websiteId: site.id,
+                        elevation,
+                        attemptAcme: true,
+                      })
+                      setReadiness((old) => ({ ...old, [site.id]: report }))
+                      setNotice(report.summary)
+                    })
+                  }
+                  onOpenWebsite={(url) => void act(() => rpc('shell.openExternal', { url }))}
+                  onReconcile={() =>
+                    void act(async () => {
+                      const res = await rpc('websites.reconcile', {
+                        sessionId,
+                        websiteId: site.id,
+                        elevation,
+                      })
+                      setReconciled(res)
+                      setNotice(res.summary)
+                      await query.refetch()
+                      await client.invalidateQueries({ queryKey: ['website-history', sessionId] })
+                    })
+                  }
+                  onReviewRecovery={() => setTab('history')}
+                />
               )}
             </section>
           )}
@@ -1212,9 +1438,10 @@ export function Websites({
       )}
       {update && (
         <UpdateWizard
-          site={update}
+          site={update.site}
           sessionId={sessionId}
           elevation={elevation}
+          initialRemotePath={update.sourcePath}
           onClose={() => setUpdate(undefined)}
           onStarted={() => {
             setUpdate(undefined)

@@ -13,6 +13,9 @@ import type { Input, Route } from '../schemas'
 import type { WorkspaceLayout } from '../workspace'
 import type {
   DiscoveryResult,
+  FolderInspection,
+  ReadinessReport,
+  ReconciliationResult,
   WebsiteRecord,
   DeploymentPreview,
   DeploymentHistory,
@@ -28,6 +31,10 @@ import type {
 } from '../../domain/applications/types'
 export interface Outputs {
   'websites.discover': DiscoveryResult
+  'websites.inspectFolder': FolderInspection
+  'websites.preparePublish': DeploymentPreview
+  'websites.checkReadiness': ReadinessReport
+  'websites.reconcile': ReconciliationResult
   'websites.save': WebsiteRecord
   'websites.pickSource': { token: string; name: string } | null
   'websites.prepare': DeploymentPreview

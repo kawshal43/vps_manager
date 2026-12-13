@@ -52,6 +52,14 @@ export class MemoryWebsiteFs {
       this.nodes.delete(to)
       void this.rename(from, to).then(() => cb(), cb)
     },
+    unlink: (path: string, cb: (e?: Error) => void) => {
+      if (!this.nodes.has(path)) {
+        cb(new AppError('FILE_NOT_FOUND', 'Missing fixture path'))
+        return
+      }
+      this.nodes.delete(path)
+      cb()
+    },
   }
   constructor(strategy: 'compose' | 'static' = 'compose') {
     for (const path of ['/', '/home', '/home/demo', '/home/demo/project', '/home/demo/source'])
