@@ -8,6 +8,8 @@ Version 0.3.0 adds a desktop workspace with a taskbar, launcher, movable/resizab
 
 The `kawshal/Buildfeatures` branch adds **Websites & Deployments**: read-only Nginx/Compose discovery, website import, source-update previews, selected-service Compose builds, static releases, application backups, health checks, logs and explicit restore. Standalone runtime adapters, migrations and database/media backup or restore are not implemented. Read the [supported scope and deployment guide](docs/websites-deployments.md) before using it. This feature is unreleased; the version remains 0.3.2.
 
+The [website deployment and publishing plan](docs/website-deployment-plan.md) covers **Deploy here** in Files, verified updates, the shared progress screen, and recovery.
+
 ## Run
 
 Requires Windows 10/11 x64 and Node.js 22.12+ (development was verified with Node 24.14.1).
