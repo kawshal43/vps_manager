@@ -48,6 +48,12 @@ const Websites = lazy(() =>
 )
 type ServerTab = 'overview' | 'services' | 'monitoring' | 'logs'
 type TerminalRequest = { id: string; cwd: string }
+type WebsiteRequest = {
+  id: string
+  websiteId?: string
+  sourcePath?: string
+  openUpdate?: boolean
+}
 
 function WindowApp({
   w,
@@ -57,7 +63,9 @@ function WindowApp({
   request,
   openTerminal,
   openFolder,
+  openWebsite,
   folderRequest,
+  websiteRequest,
   navigate,
 }: {
   w: DesktopWindow
@@ -67,7 +75,14 @@ function WindowApp({
   request?: TerminalRequest
   openTerminal: (s: ServerSession, cwd: string) => void
   openFolder: (s: ServerSession, path: string) => void
+  openWebsite: (
+    s: ServerSession,
+    websiteId: string,
+    sourcePath?: string,
+    openUpdate?: boolean,
+  ) => void
   folderRequest?: TerminalRequest
+  websiteRequest?: WebsiteRequest
   navigate: (module: Module, s: ServerSession) => void
 }) {
   const client = useQueryClient()
@@ -103,6 +118,9 @@ function WindowApp({
             active={visible && online}
             openTerminal={(cwd) => openTerminal(session, cwd)}
             openEditor={(path) => useDesktop.getState().open('editor', session, path)}
+            openWebsite={(websiteId, sourcePath, openUpdate) =>
+              openWebsite(session, websiteId, sourcePath, openUpdate)
+            }
           />
         )}
         {w.app === 'terminal' && w.started && (
@@ -136,6 +154,7 @@ function WindowApp({
           <Websites
             session={session}
             active={visible && online}
+            request={websiteRequest}
             openFolder={(path) => openFolder(session, path)}
             openTerminal={(cwd) => openTerminal(session, cwd)}
             openEditor={(path) => useDesktop.getState().open('editor', session, path)}
@@ -214,6 +233,7 @@ export function Desktop({
   const [uploading, setUploading] = useState(false)
   const [requests, setRequests] = useState<Record<string, TerminalRequest>>({})
   const [folderRequests, setFolderRequests] = useState<Record<string, TerminalRequest>>({})
+  const [websiteRequests, setWebsiteRequests] = useState<Record<string, WebsiteRequest>>({})
   const attached = useRef(new Set<string>())
   const opened = windows.filter((w) => !w.sessionId || w.sessionId === activeId)
   const online = session?.state === 'CONNECTED'
@@ -229,6 +249,18 @@ export function Desktop({
   const openFolder = (s: ServerSession, path: string) => {
     setFolderRequests((r) => ({ ...r, [s.id]: { id: crypto.randomUUID(), cwd: path } }))
     useDesktop.getState().open('files', s)
+  }
+  const openWebsite = (
+    s: ServerSession,
+    websiteId: string,
+    sourcePath?: string,
+    openUpdate?: boolean,
+  ) => {
+    setWebsiteRequests((r) => ({
+      ...r,
+      [s.id]: { id: crypto.randomUUID(), websiteId, sourcePath, openUpdate },
+    }))
+    useDesktop.getState().open('websites', s)
   }
   const navigate = (module: Module, s: ServerSession) => {
     if (['overview', 'services', 'monitoring', 'logs'].includes(module)) {
@@ -476,7 +508,9 @@ export function Desktop({
                   request={w.sessionId ? requests[w.sessionId] : undefined}
                   openTerminal={openTerminal}
                   openFolder={openFolder}
+                  openWebsite={openWebsite}
                   folderRequest={w.sessionId ? folderRequests[w.sessionId] : undefined}
+                  websiteRequest={w.sessionId ? websiteRequests[w.sessionId] : undefined}
                   navigate={navigate}
                 />
               </Suspense>

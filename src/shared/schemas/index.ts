@@ -4,6 +4,8 @@ import {
   websiteInputSchema,
   updateSourceSchema,
   relativeWebsitePath,
+  publishRequestSchema,
+  serviceName,
 } from '../../domain/websites/types'
 const id = z.string().uuid()
 export const host = z
@@ -84,6 +86,20 @@ export const preferencesSchema = z
   .strict()
 export const schemas = {
   'websites.discover': session.extend({ elevation: z.enum(['none', 'sudo']) }),
+  'websites.inspectFolder': session.extend({
+    path: remotePath,
+    elevation: z.enum(['none', 'sudo']),
+  }),
+  'websites.preparePublish': session.extend({ request: publishRequestSchema }),
+  'websites.checkReadiness': session.extend({
+    websiteId: id,
+    elevation: z.enum(['none', 'sudo']),
+    attemptAcme: z.boolean().optional(),
+  }),
+  'websites.reconcile': session.extend({
+    websiteId: id,
+    elevation: z.enum(['none', 'sudo']),
+  }),
   'websites.save': session.extend({ websiteId: id.optional(), config: websiteInputSchema }),
   'websites.pickSource': session.extend({ kind: z.enum(['folder', 'zip']) }),
   'websites.prepare': session.extend({
@@ -92,6 +108,7 @@ export const schemas = {
     source: updateSourceSchema,
     elevation: z.enum(['none', 'sudo']),
     paths: z.array(relativeWebsitePath).max(100),
+    selectedServices: z.array(serviceName).max(12).optional(),
   }),
   'websites.discard': session.extend({ token: id }),
   'websites.deploy': session.extend({ token: id, acknowledged: z.boolean() }),

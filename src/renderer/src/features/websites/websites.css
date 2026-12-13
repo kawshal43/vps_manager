@@ -255,16 +255,152 @@
   padding-top: 14px;
   border-top: 1px solid var(--border);
   font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
-.website-progress > div {
+.website-progress-head {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 10px;
-  margin-bottom: 8px;
+  flex-wrap: wrap;
 }
-.website-progress > div span {
+.website-progress-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.website-progress-head > span {
   color: var(--muted);
   font-size: 10px;
+}
+.website-progress-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 6px 12px;
+  font-size: 11px;
+}
+.website-progress-steps li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+.website-progress-steps li.step-completed {
+  color: #39a67d;
+}
+.website-progress-steps li.step-running {
+  color: var(--accent);
+  font-weight: 600;
+}
+.website-progress-steps li.step-failed {
+  color: #cf7272;
+  font-weight: 600;
+}
+.website-progress-summary {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.website-progress-summary p {
+  margin: 0;
+  line-height: 1.5;
+}
+.website-progress-details summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.website-dns-table-wrap {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 11px;
+}
+.readiness-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+.readiness-badge.live {
+  background: #39a67d22;
+  color: #39a67d;
+  border-color: #39a67d66;
+}
+.readiness-badge.ready_on_vps {
+  background: #4e8df522;
+  color: #4e8df5;
+  border-color: #4e8df566;
+}
+.readiness-badge.waiting_for_dns,
+.readiness-badge.https_needs_attention {
+  background: #c8a45b22;
+  color: #c8a45b;
+  border-color: #c8a45b66;
+}
+.readiness-badge.unhealthy {
+  background: #cf727222;
+  color: #cf7272;
+  border-color: #cf727266;
+}
+.website-conflict-banner,
+.website-transfer-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid #c8a45b;
+  background: #c8a45b14;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.website-conflict-banner > div,
+.website-transfer-banner > div {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.website-conflict-banner p,
+.website-transfer-banner small {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+.website-service-picker {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 200px;
+  overflow: auto;
+}
+.explorer-deploy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
 }
 .website-progress progress {
   width: 100%;
@@ -273,7 +409,7 @@
 }
 .website-progress > small {
   display: block;
-  margin: 5px 0 10px;
+  margin: 0;
   color: var(--muted);
 }
 .website-history article {

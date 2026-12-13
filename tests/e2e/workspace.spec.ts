@@ -63,8 +63,13 @@ async function launch(directory: string) {
         websites: [] as WebsiteRecord[],
         websiteHistory: [] as DeploymentHistory[],
         websitePlans: new Map<string, string>(),
+        websitePublishPlans: new Map<
+          string,
+          { websiteId: string; name: string; domain: string; sourcePath: string }
+        >(),
         websiteOperations: [] as DeploymentProgress[],
         websiteFailNext: false,
+        websiteDnsReady: false,
       }
       Reflect.set(globalThis, '__desktopFixture', fixture)
       ipcMain.removeHandler('vps:invoke')
@@ -83,12 +88,14 @@ async function launch(directory: string) {
                     id: r.id,
                     name: r.config.name,
                     domain: r.config.domain,
-                    aliases: [],
-                    webServer: 'Registered',
+                    aliases: r.config.aliases ?? [],
+                    webServer: r.managedNginx ? 'Nginx' : 'Registered',
                     technology: r.config.strategy === 'static' ? 'Static assets' : 'Docker Compose',
                     support: 'supported',
-                    https: true,
+                    https: r.config.publicUrl.startsWith('https:'),
                     projectPath: r.config.projectPath,
+                    sourcePath: r.config.sourcePath,
+                    readiness: r.readiness,
                     record: r,
                     services: [],
                   }))
@@ -107,6 +114,153 @@ async function launch(directory: string) {
                     },
                   ],
             }
+          } else if (route === 'websites.inspectFolder') {
+            const path = input.path as string
+            value = {
+              path,
+              canonicalPath: path,
+              serverLabel: 'Atlas (demo@atlas.example.test:22)',
+              host: 'atlas.example.test',
+              username: 'demo',
+              suggestedName: 'Landing Site',
+              suggestedStrategy: 'static',
+              suggestedRoute: '/',
+              suggestedReleaseRoot: '/var/www/vps-manager/landing',
+              detectedIpv4: '203.0.113.10',
+              fileCount: 3,
+              totalBytes: 2048,
+              hasIndexHtml: true,
+              composeFiles: [],
+              activeTransfers: {
+                count: 0,
+                running: 0,
+                queued: 0,
+                failed: 0,
+                transferred: 0,
+                total: 0,
+              },
+              nginxAvailable: true,
+              nginxBaselineValid: true,
+              canWriteNginx: true,
+              certbotAvailable: true,
+              existingCertificates: [],
+              conflicts: [],
+              warnings: [],
+            }
+          } else if (route === 'websites.preparePublish') {
+            const req = input.request as {
+              name: string
+              domain: string
+              sourcePath: string
+              httpsMode?: string
+              publicIpv4?: string
+            }
+            const token = crypto.randomUUID()
+            const websiteId = crypto.randomUUID()
+            fixture.websitePlans.set(token, websiteId)
+            fixture.websitePublishPlans.set(token, {
+              websiteId,
+              name: req.name,
+              domain: req.domain,
+              sourcePath: req.sourcePath,
+            })
+            value = {
+              token,
+              websiteId,
+              kind: 'publish',
+              expiresAt: Date.now() + 600000,
+              method: 'full',
+              changes: {
+                added: ['index.html', 'assets/app.js'],
+                changed: [],
+                removed: [],
+                unchanged: 0,
+              },
+              bytes: 2048,
+              fileCount: 2,
+              services: [],
+              protected: [],
+              blocked: [],
+              warnings: ['The uploaded source folder stays untouched for future updates.'],
+              freeBytes: 1024 ** 3,
+              sourcePath: req.sourcePath,
+              targetPath: `/var/www/vps-manager/${req.domain.replace(/\./g, '-')}`,
+              serverLabel: 'Atlas (demo@atlas.example.test)',
+              domain: req.domain,
+              recoveryPlan: 'App-owned Nginx and release changes will be reverted on failure.',
+              routingPlan: {
+                domain: req.domain,
+                aliases: [],
+                httpsMode: req.httpsMode ?? 'http',
+                nginxConfigPath: `/etc/nginx/sites-available/vps-manager-${req.domain}.conf`,
+                nginxEnabledPath: `/etc/nginx/sites-enabled/vps-manager-${req.domain}.conf`,
+                rootPath: `/var/www/vps-manager/${req.domain.replace(/\./g, '-')}`,
+                changesSummary: [`Create app-owned Nginx config for ${req.domain}`],
+                dnsRecords: [
+                  {
+                    type: 'A',
+                    host: req.domain,
+                    value: req.publicIpv4 || '203.0.113.10',
+                    observed: [],
+                    matched: false,
+                  },
+                ],
+              },
+            }
+          } else if (route === 'websites.checkReadiness') {
+            const websiteId = input.websiteId as string
+            const rec = fixture.websites.find((w) => w.id === websiteId)
+            const domain = rec?.config.domain ?? 'landing.example.test'
+            const live = fixture.websiteDnsReady
+            const report = {
+              at: new Date().toISOString(),
+              state: live ? 'live' : 'waiting_for_dns',
+              summary: live
+                ? `${domain} is live and serving the verified release.`
+                : 'The release is ready on the VPS. Update the DNS record shown below, then select Check again.',
+              origin: {
+                ok: true,
+                code: 200,
+                url: `http://${domain}/`,
+                releaseMatched: true,
+                detail: 'Origin verified.',
+              },
+              publicCheck: {
+                ok: live,
+                code: live ? 200 : undefined,
+                url: `http://${domain}/`,
+                detail: live ? 'Public URL verified.' : 'Pending DNS.',
+              },
+              dns: {
+                status: live ? 'matched' : 'pending',
+                targetIpv4: '203.0.113.10',
+                observedIpv4: live ? ['203.0.113.10'] : [],
+                observedIpv6: [],
+                records: [
+                  {
+                    type: 'A',
+                    host: domain,
+                    value: '203.0.113.10',
+                    observed: live ? ['203.0.113.10'] : [],
+                    matched: live,
+                  },
+                ],
+                detail: live ? 'DNS matches 203.0.113.10.' : 'Update DNS record shown below.',
+              },
+              https: { required: false, status: 'not_required', detail: 'HTTP-only site.' },
+              issues: [],
+            }
+            if (rec) rec.readiness = report as WebsiteRecord['readiness']
+            const op = fixture.websiteOperations.findLast((o) => o.websiteId === websiteId)
+            if (op) {
+              op.readiness = report as DeploymentProgress['readiness']
+              op.lastVerifiedState = report.summary
+              BrowserWindow.getAllWindows()[0].webContents.send('vps:event', {
+                type: 'website-deployment',
+                operation: op,
+              })
+            }
+            value = report
           } else if (route === 'websites.save') {
             const record: WebsiteRecord = {
               id: crypto.randomUUID(),
@@ -144,17 +298,40 @@ async function launch(directory: string) {
               (h) => h.scope === input.sessionId && h.websiteId === input.websiteId,
             )
           else if (route === 'websites.deploy' || route === 'websites.restore') {
+            const publishPlan =
+              route === 'websites.deploy'
+                ? fixture.websitePublishPlans.get(input.token as string)
+                : undefined
             const websiteId =
               route === 'websites.deploy'
                 ? fixture.websitePlans.get(input.token as string)!
                 : (input.websiteId as string)
             const id = crypto.randomUUID(),
               now = new Date().toISOString()
+            if (publishPlan) {
+              fixture.websites.push({
+                id: publishPlan.websiteId,
+                scope: input.sessionId as string,
+                config: {
+                  name: publishPlan.name,
+                  domain: publishPlan.domain,
+                  projectPath: `/var/www/vps-manager/${publishPlan.domain.replace(/\./g, '-')}`,
+                  sourcePath: publishPlan.sourcePath,
+                  strategy: 'static',
+                  healthUrl: `http://${publishPlan.domain}/`,
+                  publicUrl: `http://${publishPlan.domain}/`,
+                  healthTimeoutSeconds: 60,
+                  protectedPaths: [],
+                },
+                createdAt: now,
+                updatedAt: now,
+              })
+            }
             const history: DeploymentHistory = {
               id,
               websiteId,
               scope: input.sessionId as string,
-              action: route === 'websites.deploy' ? 'deploy' : 'restore',
+              action: publishPlan ? 'publish' : route === 'websites.deploy' ? 'deploy' : 'restore',
               startedAt: now,
               status: 'running',
               message: 'Preparing fixture deployment',
@@ -170,13 +347,23 @@ async function launch(directory: string) {
               id,
               websiteId,
               sessionId: input.sessionId as string,
+              action: history.action,
               state: 'running',
-              stage: 'Staging release',
+              stage: 'Preparing the release',
               startedAt: now,
               transferred: 0,
               total: 42,
+              filesTransferred: 0,
+              filesTotal: 2,
               log: ['Verified source backup'],
               cancellable: true,
+              websiteUrl: publishPlan ? `http://${publishPlan.domain}/` : undefined,
+              steps: [
+                { id: 'inspect', label: 'Inspecting files', status: 'completed' },
+                { id: 'stage', label: 'Preparing the release', status: 'running' },
+                { id: 'publish', label: 'Publishing', status: 'pending' },
+                { id: 'verify', label: 'Verifying the website', status: 'pending' },
+              ],
             }
             fixture.websiteOperations.push(progress)
             BrowserWindow.getAllWindows()[0].webContents.send('vps:event', {
@@ -194,12 +381,65 @@ async function launch(directory: string) {
               history.message =
                 history.status === 'failed'
                   ? 'Build failed; verified backup retained'
-                  : 'Application and routing verified'
+                  : publishPlan
+                    ? 'The release is ready on the VPS. Update the DNS record shown below, then select Check again.'
+                    : 'Application and routing verified'
               progress.state = history.status
               progress.stage = history.status
               progress.transferred = 42
+              progress.filesTransferred = 2
               progress.cancellable = false
               progress.finishedAt = history.endedAt
+              progress.steps = progress.steps?.map((s) => ({
+                ...s,
+                status: history.status === 'failed' && s.id === 'stage' ? 'failed' : 'completed',
+              }))
+              if (publishPlan && history.status === 'completed') {
+                const readiness = {
+                  at: history.endedAt,
+                  state: 'waiting_for_dns' as const,
+                  summary:
+                    'The release is ready on the VPS. Update the DNS record shown below, then select Check again.',
+                  origin: {
+                    ok: true,
+                    code: 200,
+                    url: `http://${publishPlan.domain}/`,
+                    releaseMatched: true,
+                    detail: 'Origin verified.',
+                  },
+                  publicCheck: {
+                    ok: false,
+                    url: `http://${publishPlan.domain}/`,
+                    detail: 'Pending DNS.',
+                  },
+                  dns: {
+                    status: 'pending' as const,
+                    targetIpv4: '203.0.113.10',
+                    observedIpv4: [],
+                    observedIpv6: [],
+                    records: [
+                      {
+                        type: 'A' as const,
+                        host: publishPlan.domain,
+                        value: '203.0.113.10',
+                        observed: [],
+                        matched: false,
+                      },
+                    ],
+                    detail: 'Update DNS record shown below.',
+                  },
+                  https: {
+                    required: false,
+                    status: 'not_required' as const,
+                    detail: 'HTTP-only site.',
+                  },
+                  issues: [],
+                }
+                progress.readiness = readiness
+                progress.lastVerifiedState = readiness.summary
+                const rec = fixture.websites.find((w) => w.id === websiteId)
+                if (rec) rec.readiness = readiness
+              }
               BrowserWindow.getAllWindows()[0].webContents.send('vps:event', {
                 type: 'website-deployment',
                 operation: progress,
@@ -741,6 +981,51 @@ test('websites import, deployment preview, history and restore remain isolated p
     const deployCalls = await calls(app, 'websites.deploy')
     expect(deployCalls).toHaveLength(2)
     expect(deployCalls[0].input).toMatchObject({ sessionId: sessions[0].id, acknowledged: true })
+    expect(errors).toEqual([])
+  } finally {
+    await app.close()
+    await removeTestDirectory(directory, 'vps-workspace-ui-')
+  }
+})
+
+test('files Deploy here wizard publishes static site, tracks Waiting for DNS, checks again to Live, and restores progress', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'vps-workspace-ui-'))
+  const { app, page } = await launch(directory)
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  try {
+    await page.getByRole('button', { name: 'Files', exact: true }).click()
+    await page.getByRole('button', { name: 'Deploy here', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Deploy website from folder', exact: true })
+    await expect(dialog.getByLabel('Website name', { exact: true })).toHaveValue('Landing Site')
+    await dialog.getByLabel('Domain or subdomain', { exact: true }).fill('landing.example.test')
+    await dialog.getByRole('button', { name: 'Preview publication', exact: true }).click()
+    await expect(dialog.getByText('Routing & TLS changes', { exact: true })).toBeVisible()
+    await dialog.getByRole('checkbox').check()
+    await dialog.getByRole('button', { name: 'Publish website', exact: true }).click()
+    await expect(dialog.getByText('Waiting for DNS', { exact: true })).toBeVisible()
+    await expect(dialog.getByText('DNS records required', { exact: true })).toBeVisible()
+    // Close modal and verify Files shows the restored job status banner!
+    await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'View progress', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'View progress', exact: true }).click()
+    const progressModal = page.getByRole('dialog', {
+      name: 'Website deployment progress',
+      exact: true,
+    })
+    await expect(progressModal.getByText('Waiting for DNS', { exact: true })).toBeVisible()
+    // Simulate DNS update and click Check again without starting a new deployment!
+    await app.evaluate(() => {
+      ;(
+        Reflect.get(globalThis, '__desktopFixture') as { websiteDnsReady: boolean }
+      ).websiteDnsReady = true
+    })
+    await progressModal.getByRole('button', { name: 'Check again', exact: true }).click()
+    await expect(progressModal.getByText('Live', { exact: true })).toBeVisible()
+    await expect(
+      progressModal.getByRole('button', { name: 'Open website', exact: true }),
+    ).toBeEnabled()
+    expect(await calls(app, 'websites.deploy')).toHaveLength(1)
     expect(errors).toEqual([])
   } finally {
     await app.close()

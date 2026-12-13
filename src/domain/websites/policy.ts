@@ -6,6 +6,8 @@ import { relativeWebsitePath, type FileEntry, type FileChanges, type WebsiteInpu
 
 export const MAX_FILES = 10000
 export const MAX_BYTES = 2 * 1024 ** 3
+export const DEFAULT_RETAINED_ASSET_HOURS = 24
+
 export function hash(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -15,6 +17,23 @@ export function childPath(root: string, relative: string): string {
   if (!path.startsWith(validatePath(root) + '/'))
     throw new AppError('INVALID_PATH', 'Path escaped the project directory.')
   return path
+}
+export function resolveRelativeSitePath(input: string): string {
+  const normalized = input
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+  return relativeWebsitePath.parse(normalized)
+}
+export function websiteSlug(nameOrDomain: string): string {
+  const clean = nameOrDomain
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+  return clean || 'website'
 }
 export function deploymentPath(path: string, home: string): string {
   const clean = validatePath(path)
@@ -35,6 +54,13 @@ export function deploymentPath(path: string, home: string): string {
     )
   return clean
 }
+export function isTransferTempFile(path: string): boolean {
+  const base = posix.basename(path)
+  return /^\.vps-manager-[a-f0-9-]+\.part$/i.test(base) || /^\.vps-link-[a-f0-9-]+$/i.test(base)
+}
+export function isReleaseMarker(path: string): boolean {
+  return path === '.vps-release-id'
+}
 export function isProtected(path: string, extras: string[] = []): boolean {
   const parts = path.toLowerCase().split('/')
   return (
@@ -45,6 +71,62 @@ export function isProtected(path: string, extras: string[] = []): boolean {
         ) || /\.(?:pem|key|p12|pfx|keystore|sql|dump|sqlite|sqlite3)$/.test(p),
     ) || extras.some((p) => path === p || path.startsWith(p + '/'))
   )
+}
+export function isMigrationPath(path: string): boolean {
+  return /(?:^|\/)(?:migrations?|db\/(?:migration|changelog)|flyway|liquibase|alembic\/versions|prisma\/(?:schema\.prisma|migrations))(?:\/|\.|$)|(?:^|\/)schema\.sql$/i.test(
+    path,
+  )
+}
+export function isContentHashedAsset(path: string): boolean {
+  if (isProtected(path) || path.endsWith('.html') || path.endsWith('.htm')) return false
+  const base = posix.basename(path)
+  return (
+    /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*[.-](?:[a-f0-9]{8,32}|[A-Za-z0-9_-]{8,24})\.(?:js|mjs|cjs|css|woff2?|ttf|eot|svg|png|jpe?g|webp|avif|gif|ico|wasm|json|map)(?:\.(?:gz|br))?$/.test(
+      base,
+    ) &&
+    /[0-9]/.test(base) &&
+    /[a-fA-F]/.test(base)
+  )
+}
+export function detectCaseCollisions(paths: string[]): string[] {
+  const seen = new Map<string, string>()
+  const collisions = new Set<string>()
+  for (const path of paths) {
+    const parts = path.split('/')
+    for (let i = 1; i <= parts.length; i++) {
+      const prefix = parts.slice(0, i).join('/')
+      const key = prefix.toLowerCase()
+      const prev = seen.get(key)
+      if (prev && prev !== prefix) {
+        collisions.add(`${prev} vs ${prefix}`)
+      } else if (!prev) {
+        seen.set(key, prefix)
+      }
+    }
+  }
+  return [...collisions].sort()
+}
+export function detectPathTypeConflicts(currentPaths: string[], incomingPaths: string[]): string[] {
+  const currentSet = new Set(currentPaths)
+  const incomingSet = new Set(incomingPaths)
+  const currentDirs = new Set<string>()
+  const incomingDirs = new Set<string>()
+  for (const p of currentPaths) {
+    const parts = p.split('/')
+    for (let i = 1; i < parts.length; i++) currentDirs.add(parts.slice(0, i).join('/'))
+  }
+  for (const p of incomingPaths) {
+    const parts = p.split('/')
+    for (let i = 1; i < parts.length; i++) incomingDirs.add(parts.slice(0, i).join('/'))
+  }
+  const conflicts = new Set<string>()
+  for (const p of incomingSet) {
+    if (currentDirs.has(p)) conflicts.add(`${p} (directory in active release, file in source)`)
+  }
+  for (const d of incomingDirs) {
+    if (currentSet.has(d)) conflicts.add(`${d} (file in active release, directory in source)`)
+  }
+  return [...conflicts].sort()
 }
 export function compareFiles(
   current: FileEntry[],
@@ -61,6 +143,20 @@ export function compareFiles(
     removed: method === 'full' ? current.filter((f) => !next.has(f.path)).map((f) => f.path) : [],
     unchanged: source.filter((f) => old.get(f.path)?.hash === f.hash).length,
   }
+}
+export function detectPermissionChanges(
+  current: FileEntry[],
+  source: FileEntry[],
+  compareModes = true,
+): string[] {
+  if (!compareModes) return []
+  const old = new Map(current.map((f) => [f.path, f]))
+  return source
+    .filter((f) => {
+      const prev = old.get(f.path)
+      return prev && prev.hash === f.hash && (prev.mode & 0o755) !== (f.mode & 0o755)
+    })
+    .map((f) => f.path)
 }
 export function manifestHash(files: FileEntry[]): string {
   return hash(JSON.stringify([...files].sort((a, b) => a.path.localeCompare(b.path))))
