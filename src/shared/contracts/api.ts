@@ -31,6 +31,8 @@ import type {
 } from '../../domain/applications/types'
 export interface Outputs {
   'websites.discover': DiscoveryResult
+  'websites.setDiscoverySudo': void
+  'websites.importDiscovered': WebsiteRecord
   'websites.inspectFolder': FolderInspection
   'websites.preparePublish': DeploymentPreview
   'websites.checkReadiness': ReadinessReport

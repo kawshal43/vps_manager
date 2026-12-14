@@ -113,6 +113,7 @@ export async function registerApi(
   await websiteRepository.load().catch(() => {})
   const websites = new WebsiteManager(sessions, websiteRepository, confirm, emit, {
     getTransfers: () => transfers.list(),
+    discoverySettings: repository,
   })
   const websiteSources = new Map<
     string,
@@ -135,7 +136,10 @@ export async function registerApi(
     return c.path
   }
   const handlers: Handlers = {
-    'websites.discover': (p) => websites.discover(p.sessionId, p.elevation),
+    'websites.discover': (p) => websites.discover(p.sessionId),
+    'websites.setDiscoverySudo': (p) => websites.setDiscoverySudo(p.sessionId, p.enabled),
+    'websites.importDiscovered': (p) =>
+      websites.importDiscovered(p.sessionId, p.siteId, p.revision),
     'websites.inspectFolder': (p) => websites.inspectFolder(p.sessionId, p.path, p.elevation),
     'websites.preparePublish': (p) => websites.preparePublish(p.sessionId, p.request),
     'websites.checkReadiness': (p) =>

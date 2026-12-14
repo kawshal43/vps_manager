@@ -132,9 +132,16 @@ const staticAdapter: WebsiteDeploymentAdapter = {
     )
       throw new AppError('FILE_CONFLICT', 'The document root changed before activation.')
     await sftpCall<void>((cb) => fs.sftp.symlink(release, temp, (e) => cb(e, undefined)))
-    if (record.activeRelease)
-      await sftpCall<void>((cb) => fs.sftp.ext_openssh_rename(temp, path, (e) => cb(e, undefined)))
-    else {
+    if (record.activeRelease) {
+      try {
+        await sftpCall<void>((cb) =>
+          fs.sftp.ext_openssh_rename(temp, path, (e) => cb(e, undefined)),
+        )
+      } catch (error) {
+        await sftpCall<void>((cb) => fs.sftp.unlink(temp, (e) => cb(e, undefined))).catch(() => {})
+        throw error
+      }
+    } else {
       await fs.rename(path, originalBackup)
       try {
         await sftpCall<void>((cb) => fs.sftp.rename(temp, path, (e) => cb(e, undefined)))

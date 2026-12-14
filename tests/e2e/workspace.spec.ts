@@ -61,6 +61,9 @@ async function launch(directory: string) {
         calls: [] as { route: string; input: Record<string, unknown> }[],
         shells: 0,
         websites: [] as WebsiteRecord[],
+        detectedWebsite: undefined as WebsiteInput | undefined,
+        discoveryNeedsSudo: false,
+        discoverySudo: new Set<string>(),
         websiteHistory: [] as DeploymentHistory[],
         websitePlans: new Map<string, string>(),
         websitePublishPlans: new Map<
@@ -80,9 +83,13 @@ async function launch(directory: string) {
           let value: unknown
           if (route === 'websites.discover') {
             const records = fixture.websites.filter((r) => r.scope === input.sessionId)
+            const discoverySudo = fixture.discoverySudo.has(input.sessionId as string)
+            const denied = fixture.discoveryNeedsSudo && !discoverySudo
             value = {
               at: new Date().toISOString(),
               warnings: ['Offline website presentation fixture'],
+              discoverySudo,
+              dockerElevation: fixture.discoveryNeedsSudo && discoverySudo ? 'sudo' : 'none',
               websites: records.length
                 ? records.map((r) => ({
                     id: r.id,
@@ -111,9 +118,24 @@ async function launch(directory: string) {
                       https: true,
                       services: [],
                       configPath: '/etc/nginx/sites-available/example',
+                      ...(fixture.detectedWebsite && !denied
+                        ? {
+                            projectPath: fixture.detectedWebsite.projectPath,
+                            detectedImport: {
+                              config: fixture.detectedWebsite,
+                              revision: 'a'.repeat(64),
+                            },
+                          }
+                        : denied
+                          ? { discoveryIssue: 'Docker access is denied.' }
+                          : {}),
                     },
                   ],
             }
+          } else if (route === 'websites.setDiscoverySudo') {
+            const id = input.sessionId as string
+            if (input.enabled) fixture.discoverySudo.add(id)
+            else fixture.discoverySudo.delete(id)
           } else if (route === 'websites.inspectFolder') {
             const path = input.path as string
             value = {
@@ -261,11 +283,14 @@ async function launch(directory: string) {
               })
             }
             value = report
-          } else if (route === 'websites.save') {
+          } else if (route === 'websites.save' || route === 'websites.importDiscovered') {
+            const config =
+              route === 'websites.save' ? (input.config as WebsiteInput) : fixture.detectedWebsite
+            if (!config) throw new Error('Missing detected website fixture')
             const record: WebsiteRecord = {
               id: crypto.randomUUID(),
               scope: input.sessionId as string,
-              config: input.config as WebsiteInput,
+              config,
               createdAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
             }
@@ -838,6 +863,91 @@ test('terminal right-click and shortcuts copy and paste through the system clipb
       await app.close()
       await removeTestDirectory(directory, 'vps-workspace-ui-')
     }
+  }
+})
+
+test('verified website settings open the first update with saved discovery access', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'vps-workspace-ui-'))
+  const { app, page } = await launch(directory)
+  try {
+    const config: WebsiteInput = {
+      name: 'Discovered website',
+      domain: 'example.test',
+      projectPath: '/home/demo/project',
+      strategy: 'compose',
+      publicUrl: 'https://example.test/',
+      healthUrl: 'https://example.test/',
+      healthTimeoutSeconds: 60,
+      protectedPaths: [],
+      compose: { project: 'example', files: ['compose.yml'], services: ['web'] },
+    }
+    await app.evaluate((_electron, value) => {
+      const fixture = Reflect.get(globalThis, '__desktopFixture') as {
+        detectedWebsite?: WebsiteInput
+        discoveryNeedsSudo: boolean
+      }
+      fixture.detectedWebsite = value
+      fixture.discoveryNeedsSudo = true
+    }, config)
+    await page.getByRole('button', { name: 'Open launcher', exact: true }).click()
+    await page
+      .getByRole('dialog')
+      .getByRole('button', { name: /^Websites & Deployments Discover/ })
+      .click()
+    const websites = page.getByRole('region', {
+      name: 'Websites & Deployments window',
+      exact: true,
+    })
+    const discoveryAccess = websites.getByLabel('Allow existing sudo for discovery on this server')
+    await expect(websites.getByText('Docker access is denied.', { exact: true })).toBeVisible()
+    await expect(
+      websites.getByRole('button', { name: 'Update website', exact: true }),
+    ).toBeDisabled()
+    await discoveryAccess.check()
+    await expect(websites.getByText(/Verified settings/)).toBeVisible()
+    await page.reload()
+    await expect(discoveryAccess).toBeChecked()
+    await expect(websites.getByText(/Verified settings/)).toBeVisible()
+    await websites.getByRole('button', { name: 'Update website', exact: true }).click()
+    const wizard = page.getByRole('dialog', { name: 'Update Discovered website', exact: true })
+    await expect(wizard.getByText(config.projectPath, { exact: true })).toBeVisible()
+    await expect(wizard.getByText('compose.yml', { exact: true })).toBeVisible()
+    await wizard.getByRole('button', { name: 'Use detected settings', exact: true }).click()
+    await expect(wizard.getByLabel('Update source', { exact: true })).toBeVisible()
+    const deploymentAccess = wizard.getByLabel('Use existing sudo for Docker during this update')
+    await expect(deploymentAccess).not.toBeChecked()
+    await deploymentAccess.check()
+    await wizard.getByLabel('Update source', { exact: true }).selectOption('remote')
+    await wizard
+      .getByLabel('Source directory on this server', { exact: true })
+      .fill('/home/demo/new-source')
+    await wizard.getByRole('button', { name: 'Inspect deployment', exact: true }).click()
+    await expect(
+      wizard.getByRole('button', { name: 'Back up & deploy', exact: true }),
+    ).toBeDisabled()
+    const calls = await app.evaluate(() => {
+      const fixture = Reflect.get(globalThis, '__desktopFixture') as {
+        calls: { route: string; input: Record<string, unknown> }[]
+      }
+      return fixture.calls
+    })
+    const routes = calls.map(({ route }) => route)
+    expect(calls.filter(({ route }) => route === 'websites.setDiscoverySudo')).toEqual([
+      { route: 'websites.setDiscoverySudo', input: { sessionId: sessions[0].id, enabled: true } },
+    ])
+    expect(calls.filter(({ route }) => route === 'websites.discover').length).toBeGreaterThan(1)
+    for (const { input } of calls.filter(
+      ({ route }) => route === 'websites.discover' || route === 'websites.importDiscovered',
+    ))
+      expect(input).not.toHaveProperty('elevation')
+    expect(calls.find(({ route }) => route === 'websites.prepare')?.input.elevation).toBe('sudo')
+    expect(routes).toContain('websites.importDiscovered')
+    expect(routes).toContain('websites.prepare')
+    expect(routes).not.toContain('websites.save')
+    expect(routes).not.toContain('websites.deploy')
+  } finally {
+    await app.close()
+    await removeTestDirectory(directory, 'vps-workspace-ui-')
   }
 })
 

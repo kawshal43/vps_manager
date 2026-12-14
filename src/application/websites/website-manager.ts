@@ -46,6 +46,7 @@ import {
 } from '../../domain/websites/types'
 import type { TransferJob } from '../../domain/transfers/types'
 import { WebsiteRepository } from '../../infrastructure/persistence/websites'
+import type { SettingsRepository } from '../../infrastructure/persistence/store'
 import {
   ProjectIO,
   cleanSource,
@@ -145,6 +146,10 @@ export interface WebsiteManagerOptions {
   getTransfers?: () => TransferJob[]
   dns?: DnsLookup
   external?: ExternalFetcher
+  discoverySettings?: Pick<
+    SettingsRepository,
+    'allowsWebsiteDiscoverySudo' | 'setWebsiteDiscoverySudo'
+  >
 }
 
 function createSteps(isPublish: boolean): DeploymentStep[] {
@@ -200,6 +205,7 @@ export class WebsiteManager {
   private getTransfers: () => TransferJob[]
   private dns: DnsLookup
   private external: ExternalFetcher
+  private discoverySettings?: WebsiteManagerOptions['discoverySettings']
 
   constructor(
     private sessions: SessionManager,
@@ -214,6 +220,7 @@ export class WebsiteManager {
     this.getTransfers = options.getTransfers ?? (() => [])
     this.dns = options.dns ?? defaultDnsLookup
     this.external = options.external ?? defaultExternalFetcher()
+    this.discoverySettings = options.discoverySettings
   }
 
   scope(id: string): string {
@@ -246,15 +253,62 @@ export class WebsiteManager {
       )
   }
 
-  async discover(id: string, elevation: Elevation) {
-    const result = await this.discovery.discover(
+  private discoveryIdentity(id: string): string | undefined {
+    const fingerprint = this.sessions.get(id).hostFingerprint
+    if (fingerprint) return hash(JSON.stringify([this.scope(id), fingerprint]))
+    return undefined
+  }
+
+  private allowsDiscoverySudo(id: string): boolean {
+    const identity = this.discoveryIdentity(id)
+    return !!identity && !!this.discoverySettings?.allowsWebsiteDiscoverySudo(identity)
+  }
+
+  async setDiscoverySudo(id: string, enabled: boolean): Promise<void> {
+    const identity = this.discoveryIdentity(id)
+    if (!identity || !this.discoverySettings)
+      throw new AppError(
+        'INVALID_REQUEST',
+        'Connect to a verified SSH host to save discovery access.',
+      )
+    await this.discoverySettings.setWebsiteDiscoverySudo(identity, enabled)
+  }
+
+  async discover(id: string, elevation: Elevation = 'none') {
+    const scope = this.scope(id)
+    const { result } = await this.discovery.discover(
+      id,
+      this.repository.records(scope),
+      elevation,
+      true,
+      () => this.allowsDiscoverySudo(id),
+    )
+    for (const site of result.websites)
+      site.lastDeployment = this.repository.history(scope, site.id).at(-1)?.endedAt
+    return { ...result, discoverySudo: this.allowsDiscoverySudo(id) }
+  }
+
+  async importDiscovered(
+    id: string,
+    siteId: string,
+    revision: string,
+    elevation: Elevation = 'none',
+  ) {
+    const { result } = await this.discovery.discover(
       id,
       this.repository.records(this.scope(id)),
       elevation,
+      siteId,
+      () => this.allowsDiscoverySudo(id),
     )
-    for (const site of result.websites)
-      site.lastDeployment = this.repository.history(this.scope(id), site.id).at(-1)?.endedAt
-    return result
+    const site = result.websites.find((item) => item.id === siteId)
+    const detected = site?.detectedImport
+    if (!detected || detected.revision !== revision)
+      throw new AppError(
+        'FILE_CONFLICT',
+        site?.discoveryIssue ?? 'The detected website changed. Discover again before importing it.',
+      )
+    return this.register(id, detected.config, undefined, detected.staticLinkTarget)
   }
 
   async inspectFolder(
@@ -274,7 +328,12 @@ export class WebsiteManager {
     })
   }
 
-  async register(id: string, input: WebsiteInput, websiteId?: string): Promise<WebsiteRecord> {
+  async register(
+    id: string,
+    input: WebsiteInput,
+    websiteId?: string,
+    staticLinkTarget?: string,
+  ): Promise<WebsiteRecord> {
     const config = websiteInputSchema.parse(input),
       scope = this.scope(id)
     const existing = websiteId ? this.record(id, websiteId) : undefined
@@ -296,7 +355,16 @@ export class WebsiteManager {
     }
     const path = deploymentPath(config.projectPath, this.sessions.get(id).info.home),
       fs = this.io.fs(id)
-    if (!existing?.activeRelease) {
+    if (staticLinkTarget) {
+      if (
+        existing ||
+        config.strategy !== 'static' ||
+        !(await fs.lstat(path)).isSymbolicLink() ||
+        (await fs.realpath(path)) !== staticLinkTarget ||
+        (await fs.realpath(posix.dirname(path))) !== posix.dirname(path)
+      )
+        throw new AppError('FILE_CONFLICT', 'The live static link changed. Run Discover again.')
+    } else if (!existing?.activeRelease) {
       const stat = await fs.lstat(path)
       if (!stat.isDirectory() || stat.isSymbolicLink() || (await fs.realpath(path)) !== path)
         throw new AppError(
@@ -311,7 +379,15 @@ export class WebsiteManager {
         allDomains.some((d) => otherDomains.includes(d)) ||
         path === other.config.projectPath ||
         path.startsWith(other.config.projectPath + '/') ||
-        other.config.projectPath.startsWith(path + '/')
+        other.config.projectPath.startsWith(path + '/') ||
+        (staticLinkTarget &&
+          [other.config.projectPath, other.activeRelease].some(
+            (p) =>
+              p &&
+              (p === staticLinkTarget ||
+                p.startsWith(staticLinkTarget + '/') ||
+                staticLinkTarget.startsWith(p + '/')),
+          ))
       )
         throw new AppError(
           'FILE_CONFLICT',
@@ -324,6 +400,7 @@ export class WebsiteManager {
       id: existing?.id ?? randomUUID(),
       scope,
       config: { ...config, projectPath: path },
+      ...(staticLinkTarget ? { activeRelease: staticLinkTarget } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     }
@@ -833,40 +910,55 @@ export class WebsiteManager {
       blocked.push(...inspected.blocked)
 
       // Check container bind mount & overlapping website root conflicts
-      const discovered = await this.discovery.discover(
+      const { result: discovered, docker: inventory } = await this.discovery.discover(
         id,
         this.repository.records(this.scope(id)),
         elevation,
+        undefined,
+        () => this.allowsDiscoverySudo(id),
       )
+      const hosted = discovered.websites.find((site) => site.id === record.id)
+      const checkedRoots = [record.config.projectPath]
       if (record.config.strategy === 'static') {
-        try {
-          for (const container of await this.discovery.containers(id, elevation)) {
+        checkedRoots.push(baseline.root)
+        if (
+          record.config.nginxConfigPath &&
+          (!hosted?.staticEntryFiles ||
+            hosted.documentRoot?.replace(/\/+$/, '') !== record.config.projectPath)
+        )
+          blocked.push(
+            'The live Nginx route no longer verifies the registered static document root.',
+          )
+        if (inventory.state === 'ready') {
+          for (const container of inventory.containers) {
             if (
               container.mounts.some(
                 (m) =>
                   m.Type === 'bind' &&
                   m.Source &&
-                  (m.Source === record.config.projectPath ||
-                    m.Source.startsWith(record.config.projectPath + '/') ||
-                    record.config.projectPath.startsWith(m.Source + '/')),
+                  checkedRoots.some(
+                    (root) =>
+                      m.Source === root ||
+                      m.Source?.startsWith(root + '/') ||
+                      root.startsWith(m.Source + '/'),
+                  ),
               )
             )
               blocked.push(
                 'The static document root overlaps a container bind mount. Versioned symlink publication is unsupported for this hosting layout.',
               )
           }
-        } catch {
-          /* Discovery notes already explain unavailable Docker inspection. */
-        }
+        } else if (inventory.state !== 'missing' && record.config.nginxConfigPath)
+          blocked.push('Docker access is needed to check for bind mounts on this static release.')
       }
       for (const other of discovered.websites.filter((s) => s.id !== record.id)) {
         if (
-          [other.documentRoot, other.projectPath].some(
+          [other.documentRoot, other.projectPath, other.record?.activeRelease].some(
             (p) =>
               p &&
-              (p === record.config.projectPath ||
-                p.startsWith(record.config.projectPath + '/') ||
-                record.config.projectPath.startsWith(p + '/')),
+              checkedRoots.some(
+                (root) => p === root || p.startsWith(root + '/') || root.startsWith(p + '/'),
+              ),
           )
         )
           blocked.push(
@@ -927,6 +1019,23 @@ export class WebsiteManager {
           for (const f of current.files) assembledMap.set(f.path, f)
         }
         for (const f of incoming.files) assembledMap.set(f.path, f)
+        const entryFiles = new Set([
+          ...(record.config.staticEntryFiles ?? []),
+          ...(hosted?.staticEntryFiles ?? []),
+        ])
+        const missingPages = [...entryFiles].filter((file) => !assembledMap.has(file))
+        if (missingPages.length) {
+          const msg = `The build is missing pages used by Nginx: ${missingPages.join(', ')}.`
+          blocked.push(msg)
+          issues.push({
+            code: 'MISSING_OR_STALE_ASSET',
+            severity: 'blocker',
+            resource: missingPages[0],
+            message: msg,
+            action:
+              'Upload a build that includes these pages or use a partial update that preserves them.',
+          })
+        }
         const assembledFiles = [...assembledMap.values()]
         const indexEntry = assembledMap.get('index.html')
         expectedIndexHash = indexEntry?.hash
@@ -1042,10 +1151,23 @@ export class WebsiteManager {
         else warnings.push(issue.message)
       }
 
-      await this.sessions.exec(
-        id,
-        `test -r ${q(record.config.projectPath)} && test -w ${q(posix.dirname(record.config.projectPath))}`,
-      )
+      const parent = posix.dirname(record.config.projectPath)
+      try {
+        await this.sessions.exec(
+          id,
+          `test -r ${q(record.config.projectPath)} && test -w ${q(parent)}`,
+        )
+      } catch (error) {
+        if (record.config.strategy !== 'static') throw error
+        const msg = `The SSH account needs read access to the static root and write access to ${parent} to switch releases.`
+        blocked.push(msg)
+        issues.push({
+          code: 'PERMISSION_DENIED',
+          severity: 'blocker',
+          resource: parent,
+          message: msg,
+        })
+      }
 
       const session = this.sessions.get(id).info
       const preview: DeploymentPreview = {

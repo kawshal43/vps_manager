@@ -2,6 +2,7 @@ import { posix } from 'node:path'
 import { AppError } from '../../domain/errors/app-error'
 import { hash, websiteSlug } from '../../domain/websites/policy'
 import {
+  relativeWebsitePath,
   websiteDomain,
   websitePath,
   type HttpsMode,
@@ -13,13 +14,24 @@ interface Directive {
   args: string[]
   children?: Directive[]
 }
+export interface NginxConfigFile {
+  path: string
+  text: string
+  includePaths?: string[]
+}
+
 export interface NginxSite {
   domains: string[]
   rawServerNames?: string[]
   root?: string
   roots?: string[]
   upstream?: string
+  proxyTargets?: string[]
+  routing?: 'proxy' | 'static' | 'redirect' | 'unknown'
+  routingIssue?: string
+  staticEntryFiles?: string[]
   https: boolean
+  loopbackListener?: boolean
   certificatePath?: string
   configPath: string
   managedWebsiteId?: string
@@ -54,12 +66,7 @@ export function nginxManagedPaths(
     enabledPath: posix.join('/etc/nginx/sites-enabled', filename),
   }
 }
-export function parseNginx(
-  text: string,
-  configPath: string,
-  includeWildcards = false,
-): NginxSite[] {
-  const managedWebsiteId = extractManagedWebsiteId(text)
+function parseDirectives(text: string): Directive[] | undefined {
   const tokens: string[] = []
   let word = '',
     quote = '',
@@ -102,7 +109,7 @@ export function parseNginx(
     }
     if (ch === '$' && text[i + 1] === '{') {
       const end = text.indexOf('}', i + 2)
-      if (end < 0) return []
+      if (end < 0) return undefined
       word += text.slice(i, end + 1)
       i = end
       continue
@@ -119,7 +126,7 @@ export function parseNginx(
     word += ch
   }
   flush()
-  if (quote || escaped || tokens.length > 100000) return []
+  if (quote || escaped || tokens.length > 100000) return undefined
   let cursor = 0
   const parse = (depth = 0): Directive[] => {
     if (depth > 40) throw new Error('Nginx nesting limit')
@@ -148,8 +155,68 @@ export function parseNginx(
     return result
   }
   try {
-    const all = parse()
-    const sites: NginxSite[] = []
+    return parse()
+  } catch {
+    return undefined
+  }
+}
+
+function includePath(value?: string): string | undefined {
+  if (!value || /[$*?[\]]/.test(value) || value.split('/').includes('..')) return undefined
+  const resolved = posix.resolve('/etc/nginx', value)
+  return websitePath.safeParse(resolved).success ? resolved : undefined
+}
+
+export function nginxIncludeFiles(text: string): string[] {
+  const paths = new Set<string>()
+  const visit = (directives: Directive[]) => {
+    for (const directive of directives) {
+      const path = directive.name === 'include' ? includePath(directive.args[0]) : undefined
+      if (path) paths.add(path)
+      if (directive.children) visit(directive.children)
+    }
+  }
+  visit(parseDirectives(text) ?? [])
+  return [...paths]
+}
+
+export function parseNginxFiles(files: NginxConfigFile[], includeWildcards = false): NginxSite[] {
+  const parsed = files.flatMap((file) => {
+    const directives = parseDirectives(file.text)
+    return directives ? [{ ...file, directives }] : []
+  })
+  const byPath = new Map(
+    parsed.flatMap((file) =>
+      [file.path, ...(file.includePaths ?? [])].map((p) => [p, file] as const),
+    ),
+  )
+  const mixedContexts = parsed.some(({ directives }) =>
+    directives.some((d) => d.name === 'stream' || d.name === 'mail'),
+  )
+  const upstreams = new Map<string, string | undefined>()
+  for (const { directives } of parsed) {
+    const candidates = directives.flatMap((d) =>
+      d.name === 'http'
+        ? (d.children ?? []).map((block) => ({ block, inHttp: true }))
+        : [{ block: d, inHttp: !mixedContexts }],
+    )
+    for (const { block, inHttp } of candidates) {
+      const name = block.args[0]?.toLowerCase()
+      if (block.name !== 'upstream' || !name || !block.children) continue
+      const servers = block.children.filter((d) => d.name === 'server')
+      const endpoint = servers[0]?.args[0]
+      const address = /^(localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[a-f0-9:.]+\])(?::(\d+))?$/i.exec(
+        endpoint ?? '',
+      )
+      const unique =
+        inHttp && !upstreams.has(name) && servers.length === 1 && servers[0].args.length === 1
+      upstreams.set(name, unique && address ? `${address[1]}:${address[2] ?? '80'}` : undefined)
+    }
+  }
+
+  const sites: NginxSite[] = []
+  for (const { path: configPath, text, directives: all } of parsed) {
+    const managedWebsiteId = extractManagedWebsiteId(text)
     const walk = (nodes: Directive[]) => {
       for (const node of nodes) {
         if (node.name === 'server' && node.children) {
@@ -162,56 +229,198 @@ export function parseNginx(
             (d) => d !== '_' && (d.startsWith('*.') || d.startsWith('.')),
           )
           if (!domains.length && (!includeWildcards || !wildcards.length)) continue
-          const roots = directives
-            .filter((d) => d.name === 'root')
-            .map((d) => d.args[0])
-            .filter((p) => p?.startsWith('/') && !p.includes('$'))
-          const nestedRoots: string[] = []
-          const proxies: string[] = []
-          const findNested = (children: Directive[]) =>
-            children.forEach((d) => {
-              if (d.name === 'proxy_pass') proxies.push(d.args[0])
-              if (d.name === 'root' && d.args[0]?.startsWith('/') && !d.args[0].includes('$'))
-                nestedRoots.push(d.args[0])
-              if (d.children) findNested(d.children)
+          const serverRoots = new Set<string>()
+          const allRoots = new Set<string>()
+          const proxies = new Set<string>()
+          const staticEntryFiles = new Set<string>()
+          const listeners: Directive[] = []
+          const includes = new Set([configPath])
+          const homeRoutes = {
+            prefix: { roots: new Set<string>(), proxy: false, redirect: false },
+            exact: { roots: new Set<string>(), proxy: false, redirect: false },
+          }
+          let exactHome = false
+          let proxyOutsideKnownSubpath = false
+          let hasAlias = false
+          let serverRedirect = false
+          let routingIssue: string | undefined
+          let proxyIssue: string | undefined
+          let directivesRead = 0
+          type Context = 'server' | 'prefix' | 'exact' | 'subpath' | 'other'
+          const findNested = (children: Directive[], context: Context) => {
+            const home =
+              context === 'prefix' || context === 'exact' ? homeRoutes[context] : undefined
+            for (const d of children) {
+              if (++directivesRead > 100000) {
+                routingIssue ??= 'This site has too many included Nginx directives to verify.'
+                return
+              }
+              if (d.name === 'proxy_pass') {
+                const target = d.args[0] ?? ''
+                const parts = /^(https?:\/\/)([^/?#$]+)([^?#]*)$/i.exec(target)
+                const name = parts?.[2].toLowerCase() ?? ''
+                const endpoint = upstreams.get(name)
+                if (upstreams.has(name) && !endpoint)
+                  proxyIssue ??= 'An Nginx upstream needs a single verifiable server address.'
+                if (target.includes('$'))
+                  proxyIssue ??= 'The Nginx proxy uses a variable. Its destination needs review.'
+                proxies.add(parts && endpoint ? `${parts[1]}${endpoint}${parts[3]}` : target)
+                if (home) home.proxy = true
+                else if (context !== 'subpath') proxyOutsideKnownSubpath = true
+              }
+              if (d.name === 'root') {
+                const root = d.args[0]
+                if (root?.startsWith('/') && !root.includes('$')) {
+                  allRoots.add(root)
+                  if (context === 'server') serverRoots.add(root)
+                  home?.roots.add(root)
+                } else routingIssue ??= 'Nginx uses a variable or relative document root.'
+              }
+              if (d.name === 'try_files' || d.name === 'error_page') {
+                const last = d.args.at(-1)
+                const uri = d.name === 'try_files' && last?.startsWith('=') ? d.args.at(-2) : last
+                const file = uri?.startsWith('/') ? uri.slice(1) : undefined
+                if (
+                  file &&
+                  /\.html?$/i.test(file) &&
+                  !/[$?#]/.test(file) &&
+                  relativeWebsitePath.safeParse(file).success
+                ) {
+                  staticEntryFiles.add(file)
+                }
+              }
+              if (d.name === 'alias') {
+                hasAlias = true
+                if (d.args[0]?.startsWith('/') && !d.args[0].includes('$')) allRoots.add(d.args[0])
+                if (context !== 'subpath')
+                  routingIssue ??= 'An Nginx alias can affect the main website route.'
+              }
+              if (d.name === 'listen' && context === 'server') listeners.push(d)
+              if (/^(fastcgi_pass|grpc_pass|uwsgi_pass|scgi_pass|memcached_pass)$/.test(d.name))
+                routingIssue ??= `Nginx uses ${d.name} for this site. Review its application runtime.`
+              if (d.name === 'return' && (context === 'server' || home)) {
+                const redirect = /^[34]\d\d$/.test(d.args[0] ?? '')
+                if (context === 'server') serverRedirect ||= redirect
+                else if (home) home.redirect ||= redirect
+                if (!redirect) routingIssue ??= 'Nginx returns a fixed response on the main route.'
+              }
+              if (d.name === 'include') {
+                const path = includePath(d.args[0])
+                const included = path ? byPath.get(path) : undefined
+                if (!included)
+                  routingIssue ??= 'An included Nginx configuration file could not be verified.'
+                else if (includes.has(included.path))
+                  routingIssue ??= 'The Nginx configuration contains a circular include.'
+                else {
+                  includes.add(included.path)
+                  findNested(included.directives, context)
+                  includes.delete(included.path)
+                }
+              }
+              if (d.children) {
+                let childContext: Context = context === 'subpath' ? 'subpath' : 'other'
+                if (context === 'server' && d.name === 'location') {
+                  const location = d.args.join(' ')
+                  if (/^=\s*\/$/.test(location)) {
+                    exactHome = true
+                    childContext = 'exact'
+                  } else if (/^(?:\^~\s*)?\/$/.test(location)) childContext = 'prefix'
+                  else if (/^(?:(?:\^~|=)\s*)?\/[^\s$]+$/.test(location)) childContext = 'subpath'
+                }
+                findNested(d.children, childContext)
+              }
+            }
+          }
+          findNested(directives, 'server')
+          const proxyTargets = [...proxies]
+          const home = exactHome ? homeRoutes.exact : homeRoutes.prefix
+          const root = [...(home.roots.size ? home.roots : serverRoots)][0]
+          const https = listeners.some(
+            (d) => d.args.includes('ssl') || /(?:^|:)443$/.test(d.args[0] ?? ''),
+          )
+          const port = https ? '443' : '80'
+          // An origin probe uses IPv4 loopback. Require this virtual host to listen there.
+          const loopbackListener =
+            !listeners.length ||
+            listeners.some(({ args }) => {
+              const address = args[0]
+              if (address === `[::]:${port}`) return args.includes('ipv6only=off')
+              return [
+                port,
+                `*:${port}`,
+                `0.0.0.0:${port}`,
+                `127.0.0.1:${port}`,
+                `localhost:${port}`,
+              ].includes(address)
             })
-          findNested(directives)
+          let routing: NginxSite['routing'] = 'unknown'
+          if (serverRedirect || (home.redirect && !proxies.size)) routing = 'redirect'
+          else if (!routingIssue && !home.redirect) {
+            if (home.proxy) {
+              if (proxyIssue) routingIssue = proxyIssue
+              else routing = 'proxy'
+            } else if (
+              !proxyOutsideKnownSubpath &&
+              !homeRoutes.prefix.proxy &&
+              !hasAlias &&
+              root &&
+              allRoots.size === 1
+            ) {
+              routing = 'static'
+            } else if (proxies.size)
+              routingIssue =
+                'Discovery found a proxy, but could not verify the route that serves the home page.'
+            else if (hasAlias || allRoots.size > 1)
+              routingIssue = 'This site uses multiple filesystem routes. Verify the document root.'
+          }
           sites.push({
             domains: [...new Set(domains.map((d) => d.toLowerCase()))],
             rawServerNames: [...new Set(rawServerNames)],
-            root: new Set(roots).size === 1 ? roots[0] : undefined,
-            roots: [...new Set([...roots, ...nestedRoots])],
-            upstream: new Set(proxies).size === 1 ? proxies[0] : undefined,
-            https: directives.some(
-              (d) =>
-                d.name === 'listen' &&
-                (d.args.includes('ssl') || d.args.some((a) => /(?:^|:)443$/.test(a))),
-            ),
+            root:
+              routing === 'static'
+                ? root
+                : serverRoots.size === 1
+                  ? [...serverRoots][0]
+                  : undefined,
+            roots: [...allRoots],
+            upstream: proxyTargets.length === 1 ? proxyTargets[0] : undefined,
+            proxyTargets,
+            routing,
+            routingIssue,
+            staticEntryFiles: [...staticEntryFiles].sort(),
+            https,
+            loopbackListener,
             certificatePath: directives.find((d) => d.name === 'ssl_certificate')?.args[0],
             configPath,
             ...(managedWebsiteId ? { managedWebsiteId } : {}),
           })
-        } else if (node.children) walk(node.children)
+        } else if (node.name === 'http' && node.children) walk(node.children)
       }
     }
     walk(all)
-    return sites
-  } catch {
-    return []
   }
+  return sites
+}
+
+export function parseNginx(
+  text: string,
+  configPath: string,
+  includeWildcards = false,
+): NginxSite[] {
+  return parseNginxFiles([{ path: configPath, text }], includeWildcards)
 }
 
 export function parseNginxDump(dump: string): NginxSite[] {
   const sections = dump.split(/^# configuration file ([^\r\n]+):$/m)
   if (sections.length < 3) return parseNginx(dump, '/etc/nginx/nginx.conf', true)
-  const sites: NginxSite[] = []
+  const files: { path: string; text: string }[] = []
   for (let i = 1; i < sections.length; i += 2) {
     const file = sections[i].trim()
     const body = sections[i + 1] ?? ''
     if (!file.startsWith('/')) continue
-    sites.push(...parseNginx(body, file, true))
+    files.push({ path: file, text: body })
   }
-  return sites
+  return parseNginxFiles(files, true)
 }
 
 function wildcardMatches(pattern: string, domain: string): boolean {

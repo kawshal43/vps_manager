@@ -1,6 +1,6 @@
 {
   "name": "vps-manager",
-  "version": "0.3.2",
+  "version": "0.3.4",
   "description": "Secure Ubuntu server management over SSH and SFTP",
   "author": {
     "name": "Nuranova Solutions"

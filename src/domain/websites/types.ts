@@ -238,6 +238,7 @@ export const websiteInputSchema = z
     publicIpv4: publicIpSchema.optional(),
     publicIpv6: publicIpSchema.optional(),
     spaRouting: z.boolean().optional(),
+    staticEntryFiles: z.array(relativeWebsitePath).max(100).optional(),
     retainHashedAssetsHours: z.number().int().min(0).max(168).optional(),
     healthTimeoutSeconds: z.number().int().min(10).max(300).default(60),
     protectedPaths: z.array(relativeWebsitePath).max(50),
@@ -424,12 +425,23 @@ export interface WebsiteView {
   health?: HealthResult
   readiness?: ReadinessReport
   lastDeployment?: string
-  suggestedCompose?: { project: string; directory: string; files: string[]; services: string[] }
+  suggestedCompose?: {
+    project: string
+    directory: string
+    files: string[]
+    services: string[]
+    envFile?: string
+  }
+  detectedImport?: { config: WebsiteInput; revision?: string; staticLinkTarget?: string }
+  discoveryIssue?: string
+  staticEntryFiles?: string[]
 }
 export interface DiscoveryResult {
   websites: WebsiteView[]
   warnings: string[]
   at: string
+  discoverySudo?: boolean
+  dockerElevation?: Elevation
 }
 export interface FileEntry {
   path: string

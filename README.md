@@ -6,7 +6,7 @@ Developed by **Nuranova Solutions** — **Kawshal, Shanal and Shehan**. Develope
 
 Version 0.3.0 adds a desktop workspace with a taskbar, launcher, movable/resizable app windows and desktop uploads. Files, terminals and editor drafts stay in their server workspace when switching servers. Ubuntu package management and registered deployments remain available through the launcher. See [validation](docs/validation.md) for the environments actually tested and [release notes](docs/release.md) for remaining release gates.
 
-The `kawshal/Buildfeatures` branch adds **Websites & Deployments**: read-only Nginx/Compose discovery, website import, source-update previews, selected-service Compose builds, static releases, application backups, health checks, logs and explicit restore. Standalone runtime adapters, migrations and database/media backup or restore are not implemented. Read the [supported scope and deployment guide](docs/websites-deployments.md) before using it. This feature is unreleased; the version remains 0.3.2.
+The `kawshal/Buildfeatures` branch introduced **Websites & Deployments** with read-only Nginx/Compose discovery, website import, source-update previews, selected-service Compose builds, static releases, application backups, health checks, logs and explicit restore. Standalone runtime adapters, migrations and database/media backup or restore are not implemented. Read the [supported scope and deployment guide](docs/websites-deployments.md) before using it.
 
 The [website deployment and publishing plan](docs/website-deployment-plan.md) covers **Deploy here** in Files, verified updates, the shared progress screen, and recovery.
 
@@ -34,7 +34,7 @@ The launch script removes `ELECTRON_RUN_AS_NODE` from the desktop child’s envi
 npm run dist:win
 ```
 
-Output: `dist/VPS-Manager-0.3.2-x64-Setup.exe`. An unpacked application is available at `dist/win-unpacked/VPS Manager.exe`. This build is unsigned; public distribution requires a publisher signing certificate.
+The unsigned installer is `dist/VPS-Manager-0.3.4-x64-Setup.exe`. An unpacked application is available at `dist/win-unpacked/VPS Manager.exe`. Public distribution requires a publisher signing certificate.
 
 If version 0.1.0 shows “IPC request origin was rejected” during `npm run dev`, restart the development process after updating. Version 0.1.1 fixes the development URL normalization that blocked the desktop bridge before SSH authentication.
 

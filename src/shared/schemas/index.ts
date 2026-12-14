@@ -85,7 +85,12 @@ export const preferencesSchema = z
   })
   .strict()
 export const schemas = {
-  'websites.discover': session.extend({ elevation: z.enum(['none', 'sudo']) }),
+  'websites.discover': session,
+  'websites.setDiscoverySudo': session.extend({ enabled: z.boolean() }),
+  'websites.importDiscovered': session.extend({
+    siteId: z.string().regex(/^nginx:[a-f0-9]{24}$/),
+    revision: z.string().regex(/^[a-f0-9]{64}$/),
+  }),
   'websites.inspectFolder': session.extend({
     path: remotePath,
     elevation: z.enum(['none', 'sudo']),

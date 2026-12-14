@@ -29,10 +29,25 @@ test('website IPC validates input, requires an authenticated session and preserv
       await page.evaluate(() =>
         window.vps.invoke('websites.discover', {
           sessionId: '00000000-0000-4000-8000-000000000001',
-          elevation: 'none',
         }),
       ),
     ).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+    expect(
+      await page.evaluate(() =>
+        window.vps.invoke('websites.setDiscoverySudo', {
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          enabled: true,
+        }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+    expect(
+      await page.evaluate(() =>
+        window.vps.invoke('websites.discover', {
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          elevation: 'sudo',
+        } as never),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
     expect(
       await page.evaluate(() =>
         window.vps.invoke('websites.deploy', {

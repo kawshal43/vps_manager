@@ -74,15 +74,37 @@ export function composeAction(
       return `${base} restart --no-deps ${services}`
   }
 }
+export const discoveryFailurePrefix = 'VPS_MANAGER_DISCOVERY_FAILURE='
+
+// Report a fixed reason while keeping config fragments and raw daemon errors in the remote shell.
+const discoveryFailure = `case "$output" in
+  *[Pp]ermission\\ denied*|*password\\ is\\ required*|*not\\ in\\ the\\ sudoers*|*not\\ allowed\\ to\\ execute*|*terminal\\ is\\ required*) reason=denied;;
+  *[Cc]annot\\ connect*|*[Cc]onnection\\ refused*|*[Ee]rror\\ during\\ connect*) reason=unreachable;;
+  *) reason=failed;;
+esac; printf '%s%s\\n' '${discoveryFailurePrefix}' "$reason"; exit 0;`
+
 // Project metadata only: never request Config.Env, command arguments or arbitrary labels.
 export function containerDiscoveryCommand(elevation: Elevation): string {
   const format =
-    '{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"state":{{json .State.Status}},"health":{{if (and .State (index .State "Health"))}}{{json .State.Health.Status}}{{else}}null{{end}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"directory":{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},"files":{{json (index .Config.Labels "com.docker.compose.project.config_files")}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}'
-  return `ids=$(LC_ALL=C ${docker(elevation)} ps -aq --no-trunc) || exit; for id in $ids; do ${docker(elevation)} inspect --format ${q(format)} "$id" || exit; done`
+    '{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"state":{{json .State.Status}},"health":{{if (and .State (index .State "Health"))}}{{json .State.Health.Status}}{{else}}null{{end}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"directory":{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},"files":{{json (index .Config.Labels "com.docker.compose.project.config_files")}},"envFile":{{json (index .Config.Labels "com.docker.compose.project.environment_file")}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}'
+  const available =
+    elevation === 'sudo' ? 'test -x /usr/bin/docker' : 'command -v docker >/dev/null'
+  return [
+    `${available} || { printf '%s\\n' '${discoveryFailurePrefix}missing'; exit 0; }`,
+    `output=$(LC_ALL=C ${docker(elevation)} ps -aq --no-trunc 2>&1) || { ${discoveryFailure} }`,
+    'set -f; set -- $output; [ "$#" -gt 0 ] || exit 0',
+    `[ "$#" -le 500 ] || { printf '%s\\n' '${discoveryFailurePrefix}limited'; exit 0; }`,
+    `output=$(LC_ALL=C ${docker(elevation)} inspect --type container --format ${q(format)} -- "$@" 2>&1) || { ${discoveryFailure} }`,
+    `printf '%s\\n' "$output"`,
+  ].join('\n')
 }
-export function healthCommand(url: string): string {
-  endpointSchema.parse(url)
-  return `curl --silent --show-error --connect-timeout 5 --max-time 15 --output /dev/null --write-out '%{http_code}' --url ${q(url)}`
+export function healthCommand(url: string, localOrigin = false): string {
+  const target = new URL(endpointSchema.parse(url))
+  const port = target.port || (target.protocol === 'https:' ? '443' : '80')
+  const resolve = localOrigin
+    ? ` --noproxy '*' --resolve ${q(`${target.hostname}:${port}:127.0.0.1`)}`
+    : ''
+  return `curl${localOrigin ? ' --disable' : ''} --silent --show-error --connect-timeout 5 --max-time 15 --output /dev/null --write-out '%{http_code}'${resolve} --url ${q(url)}`
 }
 export function originProbeCommand(
   domain: string,
@@ -106,8 +128,15 @@ export function nginxTestCommand(elevation: Elevation): string {
   return `LC_ALL=C ${nginxBin(elevation)} -t 2>&1`
 }
 export function nginxDumpCommand(elevation: Elevation): string {
-  return `LC_ALL=C ${nginxBin(elevation)} -T 2>/dev/null`
+  const available = elevation === 'sudo' ? 'test -x /usr/sbin/nginx' : 'command -v nginx >/dev/null'
+  return [
+    `${available} || { printf '%s\\n' '${discoveryFailurePrefix}missing'; exit 0; }`,
+    `output=$(LC_ALL=C ${nginxBin(elevation)} -T 2>&1) || { ${discoveryFailure} }`,
+    `printf '%s\\n' "$output"`,
+  ].join('\n')
 }
+
+export const localInterfaceAddressesCommand = `ip -o addr show scope global 2>/dev/null | awk '{ sub(/\\/.*/, "", $4); print $4 }'`
 export function nginxReloadCommand(elevation: Elevation): string {
   return `LC_ALL=C ${systemctlBin(elevation)} --no-ask-password reload nginx.service`
 }

@@ -240,7 +240,7 @@ function createPublishingFixture() {
         `PORTS=${state.listeningPorts.join(',')}`,
       ].join('\n')
     }
-    if (command.includes(' -T 2>/dev/null')) {
+    if (command.includes(' -T 2>&1')) {
       return [...nginxEnabled.entries()]
         .map(([enabledPath, availPath]) => {
           const content = nginxFiles.get(availPath) ?? ''
