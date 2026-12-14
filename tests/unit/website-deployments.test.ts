@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { WebsiteManager } from '../../src/application/websites/website-manager'
 import { WebsiteRepository } from '../../src/infrastructure/persistence/websites'
+import { SettingsRepository } from '../../src/infrastructure/persistence/store'
+import { discoveryFailurePrefix } from '../../src/infrastructure/commands/websites'
 import { ProjectIO } from '../../src/infrastructure/websites/project-io'
 import type { AppEvent } from '../../src/shared/contracts/api'
 import type { DeploymentProgress } from '../../src/domain/websites/types'
@@ -22,7 +24,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
   for (const d of directories.splice(0)) await removeTestDirectory(d, 'vps-websites-test-')
 })
-async function setup(strategy: 'compose' | 'static' = 'compose') {
+async function setupManager(strategy: 'compose' | 'static') {
   const directory = await mkdtemp(join(tmpdir(), 'vps-websites-test-'))
   directories.push(directory)
   const fixture = websiteSessionFixture(strategy),
@@ -31,11 +33,23 @@ async function setup(strategy: 'compose' | 'static' = 'compose') {
     fixture.filesystems.get(id)!.asRemoteFs(),
   )
   const repository = new WebsiteRepository(directory)
+  const settings = new SettingsRepository(directory)
   await repository.load()
+  await settings.load()
   const confirm = vi.fn(async () => true)
-  const manager = new WebsiteManager(fixture.sessions, repository, confirm, (event) =>
-    events.push(event),
+  const manager = new WebsiteManager(
+    fixture.sessions,
+    repository,
+    confirm,
+    (event) => events.push(event),
+    { discoverySettings: settings },
   )
+  return { ...fixture, directory, repository, settings, manager, events, confirm }
+}
+
+async function setup(strategy: 'compose' | 'static' = 'compose') {
+  const fixture = await setupManager(strategy)
+  const { manager, events, repository } = fixture
   const record = await manager.register(firstSession, websiteConfig(strategy))
   const prepare = () =>
     manager.prepare(
@@ -65,8 +79,397 @@ async function setup(strategy: 'compose' | 'static' = 'compose') {
     await repository.flush()
     return progress!
   }
-  return { ...fixture, directory, repository, manager, record, events, confirm, prepare, completed }
+  return { ...fixture, record, prepare, completed }
 }
+
+const discoveredRoutes = [
+  '# configuration file /etc/nginx/conf.d/web-upstream.conf:',
+  'upstream app_web { server 127.0.0.1:3000; }',
+  '# configuration file /etc/nginx/snippets/app.conf:',
+  'location / { proxy_pass http://app_web; }',
+  '# configuration file /etc/nginx/sites-enabled/example.conf:',
+  'server { server_name example.test www.example.test; listen 443 ssl; include snippets/app.conf; }',
+  'server { server_name www.example.test example.test; listen 80; return 301 https://example.test$request_uri; }',
+  'server { server_name landing.test; listen 80; root /home/demo/landing; }',
+].join('\n')
+
+async function setupDiscovery() {
+  const fixture = await setupManager('compose')
+  const { exec, model, filesystems } = fixture
+  model.services.web.ports = [{ host_ip: '127.0.0.1', published: '3000', target: 3000 }]
+  const fs = filesystems.get(firstSession)!
+  await fs.ensureDirectory('/home/demo/landing')
+  fs.file('/home/demo/landing/index.html', '<html>Landing page</html>')
+  const originalExec = exec.getMockImplementation()!
+  const scan = {
+    routes: discoveredRoutes,
+    dockerDenied: false,
+    nginxDenied: false,
+    sudoDocker: false,
+    sudoNginx: false,
+    dockerFault: '',
+    hostAddresses: '',
+    binding: '127.0.0.1',
+  }
+  exec.mockImplementation(async (...args) => {
+    const command = args[1]
+    const sudo = command.includes('sudo -n --')
+    if (command.includes(' -T '))
+      return scan.nginxDenied && !(sudo && scan.sudoNginx)
+        ? discoveryFailurePrefix + 'denied'
+        : scan.routes
+    if (command.startsWith('ip -o addr ')) return scan.hostAddresses
+    if (command.includes(' ps -aq ')) {
+      if (scan.dockerDenied && !(sudo && scan.sudoDocker)) return discoveryFailurePrefix + 'denied'
+      if (scan.dockerFault) return scan.dockerFault
+      const result = await originalExec(...args)
+      return result
+        .split('\n')
+        .map((line) => {
+          const container = JSON.parse(line)
+          if (container.project === 'example') {
+            container.envFile = '/etc/example/settings.env'
+            container.ports['3000/tcp'][0].HostIp = scan.binding
+          }
+          return JSON.stringify(container)
+        })
+        .join('\n')
+    }
+    return originalExec(...args)
+  })
+  return { ...fixture, fs, scan }
+}
+
+describe('detected website import', () => {
+  it('imports a linked static frontend through SFTP snippets and preserves payment pages and the orders API', async () => {
+    const f = await setupManager('static')
+    const fs = f.filesystems.get(firstSession)!
+    const live = '/home/demo/site-current'
+    const current = '/home/demo/project'
+    fs.sftp.symlink(current, live, () => {})
+    fs.file(current + '/payment-app.html', '<html>Current payment page</html>')
+    fs.file(current + '/404.html', '<html>Current error page</html>')
+    for (const dir of ['/etc/nginx/sites-enabled', '/etc/nginx/snippets', '/etc/letsencrypt'])
+      await fs.ensureDirectory(dir)
+    fs.file(
+      '/etc/nginx/sites-enabled/site.conf',
+      [
+        'server {',
+        '  server_name shop.test www.shop.test;',
+        '  listen 443 ssl;',
+        `  root ${live};`,
+        '  include snippets/site-static.conf;',
+        '  include /etc/letsencrypt/options-ssl-nginx.conf;',
+        '  location = /api/orders { proxy_pass http://127.0.0.1:4100; }',
+        '  location ^~ /api/orders/ { proxy_pass http://127.0.0.1:4100; }',
+        '  location ^~ /payment/ { try_files $uri /payment-app.html =404; }',
+        '}',
+        'server { listen 80; server_name shop.test www.shop.test; return 404; }',
+      ].join('\n'),
+    )
+    fs.file('/etc/letsencrypt/options-ssl-nginx.conf', 'ssl_protocols TLSv1.2 TLSv1.3;')
+    const originalExec = f.exec.getMockImplementation()!
+    f.exec.mockImplementation(async (...args) => {
+      const command = args[1]
+      if (command.includes(' -T ')) throw new Error('Nginx configuration dump denied')
+      if (command.includes(' ps -aq ')) {
+        const container = JSON.parse(await originalExec(...args))
+        container.ports = { '4100/tcp': [{ HostIp: '127.0.0.1', HostPort: '4100' }] }
+        return JSON.stringify(container)
+      }
+      return originalExec(...args)
+    })
+    const findShop = async () =>
+      (await f.manager.discover(firstSession, 'none')).websites.find(
+        (site) => site.domain === 'shop.test',
+      )!
+    const unverified = await findShop()
+    expect(unverified.discoveryIssue).toMatch(/included Nginx configuration/)
+    expect(unverified.suggestedCompose).toBeUndefined()
+    fs.file(
+      '/etc/nginx/snippets/site-static.conf',
+      [
+        'if ($host = www.shop.test) { return 301 https://shop.test$request_uri; }',
+        'error_page 404 /404.html;',
+        'location = /index.html { return 301 /$is_args$args; }',
+        'location = / { try_files /index.html =404; }',
+        'location / { try_files $uri/index.html $uri =404; }',
+      ].join('\n'),
+    )
+
+    f.options.denyPermissions = true
+    const site = await findShop()
+    expect(site).toMatchObject({
+      technology: 'Static assets',
+      services: [],
+      detectedImport: {
+        staticLinkTarget: current,
+        config: {
+          projectPath: live,
+          strategy: 'static',
+          staticEntryFiles: ['404.html', 'index.html', 'payment-app.html'],
+        },
+        revision: expect.any(String),
+      },
+    })
+    expect(site.suggestedCompose).toBeUndefined()
+    const record = await f.manager.importDiscovered(
+      firstSession,
+      site.id,
+      site.detectedImport!.revision!,
+      'none',
+    )
+    expect(record.activeRelease).toBe(current)
+    const preview = () =>
+      f.manager.prepare(
+        firstSession,
+        record.id,
+        'full',
+        { kind: 'remote', path: '/home/demo/source' },
+        'none',
+        [],
+      )
+    const blocked = await preview()
+    expect(blocked.blocked).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('404.html, payment-app.html'),
+        expect.stringContaining('write access to /home/demo'),
+      ]),
+    )
+    f.options.denyPermissions = false
+    fs.file('/home/demo/source/payment-app.html', '<html>Updated payment page</html>')
+    fs.file('/home/demo/source/404.html', '<html>Updated error page</html>')
+    const ready = await preview()
+    expect(ready.blocked).toEqual([])
+    expect(ready.services).toEqual([])
+    const job = await f.manager.deploy(firstSession, ready.token, true)
+    await vi.waitFor(() => {
+      const history = f.manager.history(firstSession, record.id).find((entry) => entry.id === job)
+      expect(history?.status).toBe('completed')
+    })
+    const release = await fs.realpath(live)
+    expect(release).toContain('/releases/')
+    expect((await fs.text(release + '/payment-app.html')).content).toContain('Updated payment page')
+    expect((await fs.text(current + '/payment-app.html')).content).toContain('Current payment page')
+    expect(f.exec.mock.calls.some(([, command]) => command.includes(' compose '))).toBe(false)
+  })
+
+  it('verifies two sites on one server and opens the existing update workflow for the matched service', async () => {
+    const { manager, repository, fs, confirm, exec } = await setupDiscovery()
+    const { websites } = await manager.discover(firstSession, 'none')
+    const compose = websites.find((site) => site.domain === 'example.test')!
+    const landing = websites.find((site) => site.domain === 'landing.test')!
+    expect(websites.filter((site) => site.domain === 'example.test')).toHaveLength(1)
+    expect(compose).toMatchObject({
+      aliases: ['www.example.test'],
+      upstream: 'http://127.0.0.1:3000/',
+      services: [{ name: 'web' }],
+      detectedImport: {
+        config: {
+          projectPath: '/home/demo/project',
+          compose: {
+            project: 'example',
+            services: ['web'],
+            files: ['compose.yml'],
+            envFile: '/etc/example/settings.env',
+          },
+        },
+        revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+      },
+    })
+    expect(landing.detectedImport).toMatchObject({
+      config: { projectPath: '/home/demo/landing', strategy: 'static' },
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+    })
+    expect(repository.records(manager.scope(firstSession))).toEqual([])
+    const revision = compose.detectedImport!.revision!
+    await expect(
+      manager.importDiscovered(secondSession, compose.id, revision, 'none'),
+    ).rejects.toThrow(/detected website changed/)
+    const record = await manager.importDiscovered(firstSession, compose.id, revision, 'none')
+    const staticRecord = await manager.importDiscovered(
+      firstSession,
+      landing.id,
+      landing.detectedImport!.revision!,
+      'none',
+    )
+    expect(repository.records(manager.scope(firstSession)).map((r) => r.id)).toEqual([
+      record.id,
+      staticRecord.id,
+    ])
+    expect(
+      exec.mock.calls.some(([, cmd]) => cmd.includes("--resolve 'example.test:443:127.0.0.1'")),
+    ).toBe(true)
+    expect(fs.writes).toEqual([])
+    expect(confirm).not.toHaveBeenCalled()
+    const preview = await manager.prepare(
+      firstSession,
+      record.id,
+      'full',
+      { kind: 'remote', path: '/home/demo/source' },
+      'none',
+      [],
+    )
+    expect(preview.blocked).toEqual([])
+    expect(preview.services).toEqual(['web'])
+  })
+
+  it('rejects a previously verified mapping when the proxy target changes', async () => {
+    const { manager, scan, repository } = await setupDiscovery()
+    const { websites } = await manager.discover(firstSession, 'none')
+    const site = websites.find((item) => item.domain === 'example.test')!
+    expect(site.detectedImport?.revision).toBeDefined()
+    scan.routes = scan.routes.replace('127.0.0.1:3000', '127.0.0.1:3001')
+    await expect(
+      manager.importDiscovered(firstSession, site.id, site.detectedImport!.revision!, 'none'),
+    ).rejects.toThrow(/proxy targets did not match/)
+    expect(repository.records(manager.scope(firstSession))).toEqual([])
+  })
+
+  it('reports denied Docker access and shared deployment roots without verifying a mapping', async () => {
+    const { manager, scan } = await setupDiscovery()
+    scan.dockerDenied = true
+    let { websites } = await manager.discover(firstSession, 'none')
+    expect(websites.find((site) => site.domain === 'example.test')?.discoveryIssue).toMatch(
+      /Docker access/,
+    )
+    expect(
+      websites.find((site) => site.domain === 'example.test')?.detectedImport?.revision,
+    ).toBeUndefined()
+    expect(
+      websites.find((site) => site.domain === 'landing.test')?.detectedImport?.revision,
+    ).toBeDefined()
+
+    scan.dockerDenied = false
+    scan.routes +=
+      '\nserver { server_name shared.test; location / { proxy_pass http://127.0.0.1:3000; } }'
+    ;({ websites } = await manager.discover(firstSession, 'none'))
+    for (const domain of ['example.test', 'shared.test']) {
+      const site = websites.find((item) => item.domain === domain)!
+      expect(site.discoveryIssue).toMatch(/overlaps another website/)
+      expect(site.detectedImport?.revision).toBeUndefined()
+    }
+    expect(
+      websites.find((site) => site.domain === 'landing.test')?.detectedImport?.revision,
+    ).toBeDefined()
+  })
+
+  it('remembers approved read-only access and discovers the static and Compose sites in one scan', async () => {
+    const f = await setupDiscovery()
+    f.scan.dockerDenied = true
+    f.scan.sudoDocker = true
+    const ordinary = await f.manager.discover(firstSession)
+    expect(ordinary.discoverySudo).toBe(false)
+    expect(
+      ordinary.websites.find((s) => s.domain === 'landing.test')?.detectedImport?.revision,
+    ).toBeDefined()
+    expect(
+      ordinary.websites.find((s) => s.domain === 'example.test')?.detectedImport?.revision,
+    ).toBeUndefined()
+    expect(f.exec.mock.calls.some(([, command]) => command.includes('sudo -n --'))).toBe(false)
+
+    await f.manager.setDiscoverySudo(firstSession, true)
+    const restoredSettings = new SettingsRepository(f.directory)
+    await restoredSettings.load()
+    const restored = new WebsiteManager(f.sessions, f.repository, f.confirm, () => {}, {
+      discoverySettings: restoredSettings,
+    })
+    f.exec.mockClear()
+    const approved = await restored.discover(firstSession)
+    expect(approved).toMatchObject({ discoverySudo: true, dockerElevation: 'sudo' })
+    const landing = approved.websites.find((s) => s.domain === 'landing.test')!
+    const example = approved.websites.find((s) => s.domain === 'example.test')!
+    expect(landing.detectedImport?.revision).toBeDefined()
+    expect(example.detectedImport?.config.compose?.services).toEqual(['web'])
+    expect(
+      f.exec.mock.calls
+        .filter(([, command]) => command.includes(' ps -aq '))
+        .map(([, command]) => command.includes('sudo -n --')),
+    ).toEqual([false, true])
+    expect(f.exec.mock.calls.some(([, command]) => command.includes('/usr/sbin/nginx -T'))).toBe(
+      false,
+    )
+
+    f.scan.nginxDenied = true
+    f.scan.sudoNginx = true
+    const imported = await restored.importDiscovered(
+      firstSession,
+      example.id,
+      example.detectedImport!.revision!,
+    )
+    expect(imported.config.compose?.services).toEqual(['web'])
+    expect(
+      f.exec.mock.calls.some(([, command]) => command.includes('sudo -n -- /usr/sbin/nginx -T')),
+    ).toBe(true)
+    expect(
+      f.exec.mock.calls.some(([, command]) =>
+        / --progress plain build | up -d | restart | reload nginx/.test(command),
+      ),
+    ).toBe(false)
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.fs.writes).toEqual([])
+  })
+
+  it('binds sudo discovery to one account and SSH key and rechecks access after revocation', async () => {
+    const f = await setupDiscovery()
+    f.scan.dockerDenied = true
+    f.scan.sudoDocker = true
+    await f.manager.setDiscoverySudo(firstSession, true)
+    const approved = await f.manager.discover(firstSession)
+    const example = approved.websites.find((site) => site.domain === 'example.test')!
+    expect(example.detectedImport?.revision).toBeDefined()
+
+    f.exec.mockClear()
+    expect((await f.manager.discover(secondSession)).discoverySudo).toBe(false)
+    const original = f.hostFingerprints.get(firstSession)!
+    f.hostFingerprints.set(firstSession, 'SHA256:changed-fixture')
+    expect((await f.manager.discover(firstSession)).discoverySudo).toBe(false)
+    f.hostFingerprints.set(firstSession, original)
+    await f.manager.setDiscoverySudo(firstSession, false)
+    await expect(
+      f.manager.importDiscovered(firstSession, example.id, example.detectedImport!.revision!),
+    ).rejects.toThrow(/Docker access is denied/)
+    expect(f.exec.mock.calls.some(([, command]) => command.includes('sudo -n --'))).toBe(false)
+    const saved = new SettingsRepository(f.directory)
+    await saved.load()
+    const restored = new WebsiteManager(f.sessions, f.repository, f.confirm, () => {}, {
+      discoverySettings: saved,
+    })
+    expect((await restored.discover(firstSession)).discoverySudo).toBe(false)
+  })
+
+  it.each([
+    [discoveryFailurePrefix + 'missing', /Docker is unavailable/],
+    [discoveryFailurePrefix + 'unreachable', /Docker daemon is unreachable/],
+    [discoveryFailurePrefix + 'limited', /container or response size limit/],
+    ['invalid container inventory', /metadata that could not be verified/],
+  ])(
+    'does not retry Docker failures with sudo unless access was denied (%s)',
+    async (fault, reason) => {
+      const { manager, scan, exec } = await setupDiscovery()
+      await manager.setDiscoverySudo(firstSession, true)
+      scan.dockerFault = fault
+      const { websites } = await manager.discover(firstSession)
+      expect(websites.find((site) => site.domain === 'example.test')?.discoveryIssue).toMatch(
+        reason,
+      )
+      expect(exec.mock.calls.some(([, command]) => command.includes('sudo -n --'))).toBe(false)
+    },
+  )
+
+  it('refuses a Compose match for an address that is not on the connected VPS', async () => {
+    const { manager, model, scan } = await setupDiscovery()
+    scan.routes = scan.routes.replace('127.0.0.1:3000', '192.0.2.21:3000')
+    scan.binding = '0.0.0.0'
+    model.services.web.ports![0] = { host_ip: '0.0.0.0', published: '3000', target: 3000 }
+    const example = async () =>
+      (await manager.discover(firstSession)).websites.find((s) => s.domain === 'example.test')!
+    expect((await example()).detectedImport?.revision).toBeUndefined()
+    scan.hostAddresses = '192.0.2.21\n'
+    expect((await example()).detectedImport?.config.compose?.services).toEqual(['web'])
+    expect((await example()).detectedImport?.revision).toBeDefined()
+  })
+})
 
 describe('verified application deployment lifecycle', () => {
   it('requires declared bind storage to match the running application before source updates', async () => {

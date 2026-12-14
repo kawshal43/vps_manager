@@ -223,7 +223,7 @@ describe('website discovery and Compose isolation', () => {
     expect(command).toContain("up -d --no-deps --no-build --pull never 'web' 'api'")
     expect(command).not.toMatch(/down|prune|remove-orphans|\bdb\b/)
     expect(containerDiscoveryCommand('none')).not.toContain('.Config.Env')
-    expect(containerDiscoveryCommand('none')).toContain('|| exit')
+    expect(containerDiscoveryCommand('none')).toContain('VPS_MANAGER_DISCOVERY_FAILURE=')
     const override = buildOverride(config, model, '/home/demo/releases/one', 'release-one') as {
       services: Record<string, { build: { context: string } }>
     }

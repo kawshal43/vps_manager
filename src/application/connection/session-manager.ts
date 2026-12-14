@@ -16,6 +16,7 @@ export interface LiveSession {
   lifetime: AbortController
   info: ServerSession
   client: Client
+  hostFingerprint?: string
   sftp?: SFTPWrapper
   channels: Set<ClientChannel>
 }
@@ -236,6 +237,7 @@ export class SessionManager {
                   acceptedAt: new Date().toISOString(),
                 })
               }
+              s.hostFingerprint = fingerprint
               this.state(s, 'AUTHENTICATING')
               callback(true)
             })().catch(() => {

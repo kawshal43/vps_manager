@@ -125,7 +125,15 @@ export class MemoryWebsiteFs {
       entries: await Promise.all(
         [...this.nodes.keys()]
           .filter((p) => p !== actual && posix.dirname(p) === actual)
-          .map(async (p) => ({ name: posix.basename(p), path: p, ...(await this.lstat(p)) })),
+          .map(async (p) => {
+            const attrs = await this.lstat(p)
+            return {
+              name: posix.basename(p),
+              path: p,
+              type: attrs.isFile() ? 'file' : attrs.isDirectory() ? 'directory' : 'symlink',
+              ...attrs,
+            }
+          }),
       ),
     }
   }
@@ -190,6 +198,10 @@ export function websiteSessionFixture(strategy: 'compose' | 'static' = 'compose'
     [secondSession, new MemoryWebsiteFs(strategy)],
   ])
   const disconnected = new Set<string>()
+  const hostFingerprints = new Map([
+    [firstSession, 'SHA256:fixture-one'],
+    [secondSession, 'SHA256:fixture-two'],
+  ])
   const model: ComposeModel = {
     name: 'example',
     services: {
@@ -249,6 +261,7 @@ export function websiteSessionFixture(strategy: 'compose' | 'static' = 'compose'
     if (!filesystems.has(id) || disconnected.has(id))
       throw new AppError('NETWORK_ERROR', 'Fixture connection lost.')
     return {
+      hostFingerprint: hostFingerprints.get(id),
       info: {
         home: '/home/demo',
         profile: {
@@ -368,6 +381,7 @@ export function websiteSessionFixture(strategy: 'compose' | 'static' = 'compose'
   return {
     filesystems,
     disconnected,
+    hostFingerprints,
     model,
     options,
     exec,

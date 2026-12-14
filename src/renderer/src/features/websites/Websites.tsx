@@ -18,6 +18,7 @@ import {
   websiteInputSchema,
   type WebsiteView,
   type WebsiteInput,
+  type WebsiteRecord,
   type DeploymentPreview,
   type DeploymentProgress,
   type DeploymentHistory,
@@ -59,7 +60,8 @@ function WebsiteForm({
   onClose: () => void
   onSaved: (id: string) => void
 }) {
-  const c = site?.record?.config,
+  const saved = site?.record?.config,
+    c = saved ?? site?.detectedImport?.config,
     suggested = site?.suggestedCompose
   const [name, setName] = useState(c?.name ?? site?.name ?? '')
   const [domain, setDomain] = useState(c?.domain ?? site?.domain ?? '')
@@ -76,7 +78,7 @@ function WebsiteForm({
       suggested?.services.filter((s) => /^(web|api|app|frontend|backend)$/.test(s)).join(', ') ??
       '',
   )
-  const [env, setEnv] = useState(c?.compose?.envFile ?? '')
+  const [env, setEnv] = useState(c?.compose?.envFile ?? suggested?.envFile ?? '')
   const [health, setHealth] = useState(
     c?.healthUrl ?? (site?.domain ? `${site.https ? 'https' : 'http'}://${site.domain}/` : ''),
   )
@@ -91,7 +93,7 @@ function WebsiteForm({
     [error, setError] = useState('')
   return (
     <Modal
-      title={c ? 'Configure website' : 'Import website'}
+      title={saved ? 'Configure website' : 'Import website'}
       description="Register a verified application directory in this server/account workspace. Importing does not change the server."
       onClose={() => {
         if (!busy) onClose()
@@ -106,6 +108,13 @@ function WebsiteForm({
           const parsed = websiteInputSchema.safeParse({
             name,
             domain,
+            ...(c?.domain === domain && c.aliases ? { aliases: c.aliases } : {}),
+            ...(c?.domain === domain && c.nginxConfigPath
+              ? { nginxConfigPath: c.nginxConfigPath }
+              : {}),
+            ...(strategy === 'static' && c?.projectPath === path && c.staticEntryFiles
+              ? { staticEntryFiles: c.staticEntryFiles }
+              : {}),
             projectPath: path,
             strategy,
             healthUrl: health,
@@ -253,12 +262,13 @@ function WebsiteForm({
           supported; containerized builds can use the Compose adapter. Static sites must contain
           prebuilt assets without persistent data.
         </p>
-        {c && (
+        {saved && (
           <p className="website-note">
             Mappings with deployment history are retained for safe recovery and cannot be changed.
             Import a separate website for a different runtime mapping.
           </p>
         )}
+        {!saved && site?.discoveryIssue && <p className="website-note">{site.discoveryIssue}</p>}
         {error && <ErrorMessage error={error} />}
         <div className="modal-actions">
           <button type="button" disabled={busy} onClick={onClose}>
@@ -273,10 +283,122 @@ function WebsiteForm({
   )
 }
 
+function DetectedWebsiteReview({
+  site,
+  sessionId,
+  onClose,
+  onSaved,
+}: {
+  site: WebsiteView
+  sessionId: string
+  onClose: () => void
+  onSaved: (record: WebsiteRecord) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const detected = site.detectedImport
+  if (!detected?.revision) return null
+  const { config, revision } = detected
+  return (
+    <Modal
+      title={`Update ${site.name}`}
+      description="Review the detected deployment settings before choosing your update source."
+      onClose={() => {
+        if (!busy) onClose()
+      }}
+      wide
+    >
+      <dl className="website-facts">
+        <div>
+          <dt>Website</dt>
+          <dd>{config.publicUrl}</dd>
+        </div>
+        <div>
+          <dt>Deployment adapter</dt>
+          <dd>{config.compose ? 'Docker Compose' : 'Prebuilt static website'}</dd>
+        </div>
+        {!!config.aliases?.length && (
+          <div className="website-wide">
+            <dt>Domain aliases</dt>
+            <dd>{config.aliases.join(', ')}</dd>
+          </div>
+        )}
+        <div className="website-wide">
+          <dt>Project directory</dt>
+          <dd>{config.projectPath}</dd>
+        </div>
+        {detected.staticLinkTarget && (
+          <div className="website-wide">
+            <dt>Current static release</dt>
+            <dd>{detected.staticLinkTarget}</dd>
+          </div>
+        )}
+        {!!config.staticEntryFiles?.length && (
+          <div className="website-wide">
+            <dt>Required pages</dt>
+            <dd>{config.staticEntryFiles.join(', ')}</dd>
+          </div>
+        )}
+        {config.compose && (
+          <>
+            <div>
+              <dt>Compose project</dt>
+              <dd>{config.compose.project}</dd>
+            </div>
+            <div>
+              <dt>Application services</dt>
+              <dd>{config.compose.services.join(', ')}</dd>
+            </div>
+            <div className="website-wide">
+              <dt>Compose files</dt>
+              <dd>{config.compose.files.join(', ')}</dd>
+            </div>
+            {config.compose.envFile && (
+              <div className="website-wide">
+                <dt>Existing environment file</dt>
+                <dd>{config.compose.envFile}</dd>
+              </div>
+            )}
+          </>
+        )}
+        <div className="website-wide">
+          <dt>Health endpoint</dt>
+          <dd>{config.healthUrl}</dd>
+        </div>
+      </dl>
+      {error && <ErrorMessage error={error} />}
+      <div className="modal-actions">
+        <button disabled={busy} onClick={onClose}>
+          Cancel
+        </button>
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true)
+            setError('')
+            void rpc('websites.importDiscovered', {
+              sessionId,
+              siteId: site.id,
+              revision,
+            })
+              .then(onSaved)
+              .catch((cause) => setError(errorText(cause)))
+              .finally(() => setBusy(false))
+          }}
+        >
+          {busy ? 'Rechecking deployment settings…' : 'Use detected settings'}
+        </button>
+      </div>
+    </Modal>
+  )
+}
+
 function UpdateWizard({
   site,
   sessionId,
-  elevation,
+  elevation: initialElevation,
+  dockerElevation,
   initialRemotePath,
   onClose,
   onStarted,
@@ -284,10 +406,12 @@ function UpdateWizard({
   site: WebsiteView
   sessionId: string
   elevation: Elevation
+  dockerElevation?: Elevation
   initialRemotePath?: string
   onClose: () => void
   onStarted: () => void
 }) {
+  const [elevation, setElevation] = useState(initialElevation)
   const [method, setMethod] = useState<UpdateMethod>('full')
   const [kind, setKind] = useState<'folder' | 'zip' | 'remote' | 'git'>(
     initialRemotePath ? 'remote' : 'folder',
@@ -386,6 +510,25 @@ function UpdateWizard({
       </ol>
       {!preview ? (
         <div className="website-form">
+          {site.record?.config.strategy === 'compose' && (
+            <>
+              <label className="website-checkbox">
+                <input
+                  type="checkbox"
+                  checked={elevation === 'sudo'}
+                  disabled={busy}
+                  onChange={(e) => setElevation(e.target.checked ? 'sudo' : 'none')}
+                />
+                Use existing sudo for Docker during this update
+              </label>
+              {dockerElevation === 'sudo' && elevation === 'none' && (
+                <p className="website-note">
+                  Docker inspection required sudo on this server. Choose access for this update
+                  above.
+                </p>
+              )}
+            </>
+          )}
           <label>
             Update method
             <select
@@ -781,8 +924,8 @@ export function Websites({
     [liveLogs, setLiveLogs] = useState(false)
   const [historyLog, setHistoryLog] = useState<DeploymentHistory>()
   const query = useQuery({
-    queryKey: ['websites', sessionId, elevation],
-    queryFn: () => rpc('websites.discover', { sessionId, elevation }),
+    queryKey: ['websites', sessionId],
+    queryFn: () => rpc('websites.discover', { sessionId }),
     enabled: active,
   })
   const [handledRequest, setHandledRequest] = useState<string>()
@@ -797,6 +940,8 @@ export function Websites({
   }
   const site = allSites.find((s) => s.id === selected) ?? allSites[0]
   const registered = !!site?.record
+  const staticSite =
+    site?.record?.config.strategy === 'static' || site?.technology === 'Static assets'
   const healthQuery = useQuery({
     queryKey: ['website-health', sessionId, site?.id],
     queryFn: () => rpc('websites.health', { sessionId, websiteId: site!.id }),
@@ -929,8 +1074,26 @@ export function Websites({
       </div>
       <div className="website-tools">
         <label className="website-checkbox">
+          <input
+            type="checkbox"
+            checked={query.data?.discoverySudo ?? false}
+            disabled={busy || query.isFetching || !query.data}
+            onChange={(event) => {
+              const enabled = event.currentTarget.checked
+              void act(async () => {
+                try {
+                  await rpc('websites.setDiscoverySudo', { sessionId, enabled })
+                } finally {
+                  await client.invalidateQueries({ queryKey: ['websites'] })
+                }
+              })
+            }}
+          />
+          Allow existing sudo for discovery on this server
+        </label>
+        <label className="website-checkbox">
           <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />
-          Use existing noninteractive sudo for Docker / Nginx
+          Use existing sudo for website actions
         </label>
         <button
           disabled={busy}
@@ -997,7 +1160,9 @@ export function Websites({
                   <small>
                     {s.technology} ·{' '}
                     {s.support === 'import'
-                      ? 'Import required'
+                      ? s.detectedImport?.revision
+                        ? 'Verified settings'
+                        : 'Review required'
                       : s.support === 'partial'
                         ? 'Inspection only'
                         : s.record?.config.strategy}
@@ -1040,7 +1205,10 @@ export function Websites({
                 <button
                   className="primary"
                   disabled={
-                    !registered || site.record?.config.strategy === 'manual' || running || busy
+                    (!registered && !site.detectedImport?.revision) ||
+                    site.record?.config.strategy === 'manual' ||
+                    running ||
+                    busy
                   }
                   onClick={() => setUpdate({ site })}
                 >
@@ -1079,9 +1247,12 @@ export function Websites({
               </div>
               {!registered && (
                 <p className="website-note">
-                  {site.projectPath
-                    ? 'Import this website to verify and save its deployment mapping before updating.'
-                    : 'Deployment source not identified — Import or configure website.'}
+                  {site.detectedImport?.revision
+                    ? 'Review the detected settings when you start your first update.'
+                    : (site.discoveryIssue ??
+                      (site.projectPath
+                        ? 'Configure this website to save its deployment mapping.'
+                        : 'Deployment source not identified — Import or configure website.'))}
                 </p>
               )}
               <nav className="website-tabs" aria-label="Website detail tabs">
@@ -1096,7 +1267,7 @@ export function Websites({
                   <dl className="website-facts">
                     <div>
                       <dt>Runtime process</dt>
-                      <dd>{runtimeState(site)}</dd>
+                      <dd>{staticSite ? 'Nginx serves static files' : runtimeState(site)}</dd>
                     </div>
                     <div>
                       <dt>Hosting method</dt>
@@ -1198,12 +1369,15 @@ export function Websites({
                       </p>
                     </div>
                   )}
-                  <p className="website-note">
-                    A running container is a process state. Application health and HTTPS routing are
-                    separate checks; server-side results do not prove public reachability from other
-                    networks.
-                  </p>
-                  <h3>Associated services</h3>
+                  {!staticSite && (
+                    <>
+                      <p className="website-note">
+                        Application health and HTTPS routing are checked separately from container
+                        state.
+                      </p>
+                      <h3>Associated services</h3>
+                    </>
+                  )}
                   {site.services.length ? (
                     <table className="website-services">
                       <thead>
@@ -1225,12 +1399,12 @@ export function Websites({
                         ))}
                       </tbody>
                     </table>
-                  ) : (
+                  ) : !staticSite ? (
                     <p className="website-note">
                       No application process was reliably associated. Import a verified runtime
                       mapping.
                     </p>
-                  )}
+                  ) : null}
                 </>
               )}
               {tab === 'configuration' && (
@@ -1436,17 +1610,39 @@ export function Websites({
           }}
         />
       )}
-      {update && (
+      {update?.site.record && (
         <UpdateWizard
+          key={`${sessionId}:${update.site.id}`}
           site={update.site}
           sessionId={sessionId}
           elevation={elevation}
+          dockerElevation={query.data?.dockerElevation}
           initialRemotePath={update.sourcePath}
           onClose={() => setUpdate(undefined)}
           onStarted={() => {
             setUpdate(undefined)
             setTab('history')
             void client.invalidateQueries({ queryKey: ['website-history', sessionId] })
+          }}
+        />
+      )}
+      {update && !update.site.record && (
+        <DetectedWebsiteReview
+          site={update.site}
+          sessionId={sessionId}
+          onClose={() => setUpdate(undefined)}
+          onSaved={(record) => {
+            setSelected(record.id)
+            setUpdate({
+              ...update,
+              site: {
+                ...update.site,
+                id: record.id,
+                record,
+                projectPath: record.config.projectPath,
+              },
+            })
+            void client.invalidateQueries({ queryKey: ['websites', sessionId] })
           }}
         />
       )}

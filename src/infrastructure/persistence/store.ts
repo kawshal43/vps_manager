@@ -27,6 +27,7 @@ const schema = z.object({
     }),
   ),
   credentials: z.record(z.string(), z.string()),
+  websiteDiscoverySudo: z.array(z.string().regex(/^[a-f0-9]{64}$/)).default([]),
 })
 type Data = z.infer<typeof schema>
 export class SettingsRepository {
@@ -37,6 +38,7 @@ export class SettingsRepository {
     profiles: [],
     trustedHosts: [],
     credentials: {},
+    websiteDiscoverySudo: [],
   }
   private writes: Promise<void> = Promise.resolve()
   constructor(private directory: string) {}
@@ -80,6 +82,22 @@ export class SettingsRepository {
   }
   credential(id: string): string | undefined {
     return this.data.credentials[id]
+  }
+  allowsWebsiteDiscoverySudo(identity: string): boolean {
+    return this.data.websiteDiscoverySudo.includes(identity)
+  }
+  async setWebsiteDiscoverySudo(identity: string, enabled: boolean): Promise<void> {
+    const previous = this.data.websiteDiscoverySudo
+    if (previous.includes(identity) === enabled) return
+    const next = enabled ? [...previous, identity] : previous.filter((key) => key !== identity)
+    this.data.websiteDiscoverySudo = next
+    try {
+      await this.flush()
+    } catch (error) {
+      if (enabled && this.data.websiteDiscoverySudo === next)
+        this.data.websiteDiscoverySudo = previous
+      throw error
+    }
   }
   deployments(): Deployment[] {
     return this.data.deployments.map((value) => ({ ...value }))
